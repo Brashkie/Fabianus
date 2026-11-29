@@ -13,14 +13,8 @@ a capability.
 | `banner` | GitHub social preview, 1280×640 |
 | `favicon.svg`, `favicon.ico`, `favicon-*.png` | Icons; no glow, thicker lines |
 
-Every file comes as SVG (the source) and PNG. The PNGs are rendered from the
-SVGs; regenerate everything with:
-
-```sh
-python media/make_logo.py [path-to-chrome]
-```
-
-The SVGs that include the name use the system font (Segoe UI, falling back
+Every file comes as SVG (the source) and PNG; the PNGs are rendered from the
+SVGs. The SVGs that include the name use the system font (Segoe UI, falling back
 to Helvetica or Arial), so the PNGs are the reference rendering.
 
 Colours: gold `#fef08a` → `#f59e0b` → `#b45309`, night `#1b1f4a` → `#05060f`,
