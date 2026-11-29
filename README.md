@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="media/header-dark.png">
+    <img src="media/header-light.png" alt="Fabianus" width="600">
+  </picture>
+</p>
+
 # Fabianus
 
 A RISC-V kernel written from scratch, with formally verified core components

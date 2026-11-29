@@ -1,0 +1,24 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300">
+<defs>
+  <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#fef08a"/><stop offset="0.5" stop-color="#f59e0b"/><stop offset="1" stop-color="#b45309"/>
+  </linearGradient>
+  <linearGradient id="golddeep" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#fbbf24"/><stop offset="0.55" stop-color="#d97706"/><stop offset="1" stop-color="#92400e"/>
+  </linearGradient>
+  <radialGradient id="night" cx="0.5" cy="0.45" r="0.7">
+    <stop offset="0" stop-color="#1b1f4a"/><stop offset="1" stop-color="#05060f"/>
+  </radialGradient>
+  <filter id="halo" x="-50%" y="-50%" width="200%" height="200%">
+    <feGaussianBlur stdDeviation="30" result="b"/>
+    <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+  </filter>
+  <filter id="beam" x="-50%" y="-50%" width="200%" height="200%">
+    <feGaussianBlur stdDeviation="14" result="b"/>
+    <feMerge><feMergeNode in="b"/><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+  </filter>
+</defs>
+
+<g transform="translate(300 150) scale(0.32)"><polygon points="-175,-280 105,-280 15,280 -265,280" fill="url(#gold)" filter="url(#halo)"/><polygon points="-15,-280 265,-280 175,280 -105,280" fill="#0b0f1f" stroke="url(#gold)" stroke-width="12"/><line x1="55" y1="-330" x2="-51.0714" y2="330" stroke-width="12" stroke-linecap="round" stroke="#fff7d6" filter="url(#beam)"/></g><text x="420" y="185" text-anchor="start" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-weight="600" font-size="104" letter-spacing="22" fill="#e2e8f0">FABIANUS</text>
+</svg>
