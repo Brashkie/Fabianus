@@ -23,21 +23,29 @@ All kernel code is original. Linux is used only as a point of comparison.
 
 ## Status
 
-Milestone 39 of an ongoing series. The kernel runs on QEMU `virt`
+Milestone 41 of an ongoing series. The kernel runs on QEMU `virt`
 (rv64imac), up to 4 harts, without any firmware (`-bios none`).
 
 - **Memory:** physical frame allocator proven in SPARK, Sv39 paging, PMP.
 - **Processes:** user-mode processes in isolated address spaces;
   destroying a process costs in proportion to what it owns. A process can be
-  killed at any moment, even while it waits forever for a message.
+  killed at any moment, even while it waits forever for a message. A
+  process can create others if it holds a capability for the program, give
+  them part of its own capabilities, learn how they ended and kill them; a
+  dead child stays as a zombie until nobody names it, as in Linux until
+  `waitpid`.
 - **Shared memory:** regions that several processes can map, read-only or
   read-write. Isolation is proved in SPARK: two address spaces only reach
   the same frame if it belongs to a region both have joined.
 - **Authority:** capabilities for console, IPC endpoints, devices and shared
   regions. Each device page (UART, disk) belongs to at most one process at a
   time, proved in SPARK. Capabilities can carry a badge that only the kernel
-  sets; a server receives the sender's badge with every message, and SPARK
-  proves that no operation a process can ask for creates a new badge.
+  sets; a server receives the sender's badge with every message. A process
+  cannot forge a badge: the only way to get a new one is to create a child
+  from an endpoint it may grant, and then the kernel picks it from a counter
+  that only goes up. SPARK proves that such a badge was never carried by any
+  capability before, so a server never mistakes a new client for one that
+  left.
 - **IPC:** synchronous send/recv, call/reply, reply_recv and deferred replies,
   with direct CPU hand-off between client and server.
 - **Scheduler** (proved in SPARK):
@@ -81,7 +89,11 @@ Milestone 39 of an ongoing series. The kernel runs on QEMU `virt`
   so a handle open on a deleted file answers `STALE`, even after another
   file takes its entry. SPARK proves that no operation lowers a generation,
   that a client only reaches what it opened itself, and that no request
-  changes another client's handles.
+  changes another client's handles. When the last capability carrying a
+  client's badge disappears, because the client deleted it or died, the
+  kernel tells the server, which releases everything that client had
+  open, as Linux closes a process's descriptors when it exits. SPARK
+  proves that no such notice is ever lost or raised too early.
 - **Power cuts:** every file system operation is atomic. Rewrites go to a
   free block (copy on write), data reaches the disk before the table that
   names it, and each operation (rename across directories included)
@@ -93,10 +105,10 @@ Milestone 39 of an ongoing series. The kernel runs on QEMU `virt`
 
 ## Verification
 
-- **Proofs:** GNATprove proves 2918 checks over the whole SPARK code base,
+- **Proofs:** GNATprove proves 3088 checks over the whole SPARK code base,
   with nothing left unproved. The proof runs before every build, and a
   failure stops it.
-- **Self-tests:** 147 tests run on every boot, with 1 and with 4 harts, in
+- **Self-tests:** 154 tests run on every boot, with 1 and with 4 harts, in
   Debug and in optimized builds, and under stress with several QEMU
   instances at once.
 - **Mutation testing:** every milestone breaks its own code and
@@ -128,6 +140,8 @@ are the median of 5 runs, measured at milestone 33 against Linux 6.12 with
 | Open and close, path of one name (milestone 39) | 6667 (`LOOKUP` + `CLOSE`) | 7873 (`open` + `close`) |
 | Open and close, path of 4 names (milestone 39) | 8503 (`LOOKUP` + `CLOSE`) | 8804 (`open` + `close`) |
 | Use a handle without the disk (milestone 39) | 2785 (`STAT`) | 1661 (`fstat`) |
+| A process with 16 handles exits, until the other side knows (milestone 40) | 10570 | 79409 (`_exit` until `waitpid`) |
+| Create a child that exits at once and wait for it (milestone 41) | 15935 | 884435 (`fork` + `execve` + `waitpid`), 238798 (`posix_spawn`) |
 
 Fabianus moves bulk data through shared regions; its IPC carries 32 bytes
 per message and has no bulk copy, which is why copying is slow.
@@ -149,6 +163,13 @@ round trips to the file system server, still a little less than `open` and
 Reading 4 KiB of a file through the file system server costs about 8,300
 instructions, about 3,100 more than a raw disk read. Rewriting 4 KiB of a
 file with copy on write (milestone 36) costs about 14,200 instructions.
+When a process exits, the Linux figure is dominated by tearing down a
+forked process (16 open descriptors made no visible difference), while a
+Fabianus process is much smaller; in Fabianus, 16 open handles add about
+860 ns to the exit (9709 ns with none). Creating a process costs Fabianus
+one system call that maps a small image and copies capabilities; Linux
+duplicates the parent (`fork`) or not (`posix_spawn`), and then `execve`
+loads an ELF file and sets up a full process.
 
 These are emulator measurements, not real hardware.
 

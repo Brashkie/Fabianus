@@ -167,6 +167,21 @@ pub fn build(b: *std.Build) void {
     });
     kernel_module.addIncludePath(fs_crash_image.getOutput().dirname());
 
+    // Hito 41: el lanzador de procesos de pruebas.
+    const spawn_check = b.addSystemCommand(&rust_flags);
+    spawn_check.addArgs(&.{ "--crate-type=bin", "--crate-name=spawn_check" });
+    spawn_check.addFileArg(b.path("tests/spawn_check.rs"));
+    spawn_check.addPrefixedFileArg("--extern=fb_abi=", rust_abi_library);
+    spawn_check.addPrefixedFileArg("--extern=fb_user=", rust_user_library);
+    spawn_check.addPrefixedFileArg("-Clink-arg=-T", b.path("drivers/uart/driver.ld"));
+    spawn_check.addArg("-o");
+    const spawn_check_elf = spawn_check.addOutputFileArg("spawn_check.elf");
+    const spawn_check_image = b.addObjCopy(spawn_check_elf, .{
+        .basename = "spawn_check.bin",
+        .format = .bin,
+    });
+    kernel_module.addIncludePath(spawn_check_image.getOutput().dirname());
+
     // La imagen del disco de pruebas, con un patrón conocido (tools/mkdisk.zig).
     const mkdisk = b.addExecutable(.{ .name = "mkdisk", .root_module = b.createModule(.{
         .root_source_file = b.path("tools/mkdisk.zig"),

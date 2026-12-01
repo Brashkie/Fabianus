@@ -1083,6 +1083,110 @@ fn measureFs() void {
     }
 }
 
+/// Clientes que se van (Hito 40). Un guardián (tests/fs_check.rs) abre
+/// `count` manejadores, apunta el reloj y sale sin cerrarlos. Se mide desde
+/// su salida hasta que el servidor ha soltado su fila y vuelve a esperar, y
+/// este hilo (de prioridad baja, como el padre que espera en waitpid) se
+/// entera: vaciar sus capabilities, el aviso, preguntar por las marcas,
+/// soltar la fila. Driver, servidor y guardianes en el hart 0. Devuelve la
+/// suma de las `rounds` salidas, en unidades de reloj.
+fn departureOnce(count: u64, rounds: u64) u64 {
+    const queue = region.create(1) orelse @panic("benchmark: sin region para la cola");
+    const meta = region.create(abi.FB_FS_META_PAGES) orelse @panic("benchmark: sin region para los metadatos");
+    const data = region.create(4) orelse @panic("benchmark: sin region para los datos");
+    const driver = process.spawnWithOn(0, .disk_driver, 0, &.{
+        endpointGrant(0, 0, recv_right),
+        .{ .slot = 1, .kind = abi.FB_CAP_DEVICE, .object = abi.FB_DEVICE_DISK, .rights = send_right | recv_right },
+        endpointGrant(2, 1, recv_right),
+        regionGrant(3, queue, send_right | recv_right),
+        regionGrant(4, meta, send_right | recv_right),
+        regionGrant(5, data, send_right | recv_right),
+    }) orelse @panic("no se pudo crear el driver");
+    thread.setParams(driver, abi.FB_PRIO_NORMAL, abi.FB_SCHED_MAX_BUDGET);
+    const server = process.spawnWithOn(0, .fs_server, 4, &.{
+        endpointGrant(0, 2, recv_right),
+        endpointGrant(1, 0, send_right),
+        regionGrant(2, meta, send_right | recv_right),
+        regionGrant(3, data, send_right | recv_right),
+    }) orelse @panic("no se pudo crear el servidor de archivos");
+    thread.setParams(server, abi.FB_PRIO_NORMAL, abi.FB_SCHED_MAX_BUDGET);
+    while (thread.state(driver) != abi.FB_THREAD_BLOCKED or thread.state(server) != abi.FB_THREAD_BLOCKED) thread.yield();
+
+    // Cada proceso con su propia marca: una marca no se reutiliza.
+    var badge: u64 = 0x40_b000;
+    const client = struct {
+        fn start(argument: u64, mark: u64, region_number: u64) u64 {
+            var endpoint = endpointGrant(0, 2, send_right);
+            endpoint.badge = mark;
+            const id = process.spawnWithOn(0, .fs_check, argument, &.{
+                endpoint,
+                regionGrant(1, region_number, send_right | recv_right),
+            }) orelse @panic("no se pudo crear el proceso");
+            thread.setParams(id, abi.FB_PRIO_NORMAL, abi.FB_SCHED_MAX_BUDGET);
+            return id;
+        }
+    };
+    // Formatea y crea "hold".
+    if (sleepUntilExit(client.start(5, badge, data)).value != 0) @panic("no se pudo preparar la medida de salidas");
+    var total: u64 = 0;
+    for (0..rounds) |_| {
+        badge += 1;
+        const holder = client.start(0x20 | 3 << 8 | count << 16, badge, data);
+        while (thread.isAlive(holder) or thread.state(server) != abi.FB_THREAD_BLOCKED) thread.yield();
+        const end = timer.now();
+        const result = process.resultOf(holder);
+        if (result.kind != .exited or result.value == 0 or result.value > end) @panic("un guardian de la medida termino mal");
+        total += end - result.value;
+    }
+    badge += 1;
+    if (sleepUntilExit(client.start(8, badge, data)).value != 0) @panic("no se pudo parar el sistema de archivos");
+    region.release(queue);
+    region.release(meta);
+    region.release(data);
+    _ = waitForResult(server);
+    _ = waitForResult(driver);
+    return total;
+}
+
+fn measureDepartures() void {
+    const rounds: u64 = 64;
+    for ([_]u64{ 0, abi.FB_FS_MAX_OPEN }) |count| {
+        var runs: [x_repeats]u64 = undefined;
+        for (&runs) |*run_| run_.* = departureOnce(count, rounds);
+        uart.print("un cliente sale con ");
+        uart.printDecimal(count);
+        uart.print(" manejadores abiertos, hasta que el servidor los suelta: ");
+        printSpread(runs, rounds);
+        uart.print(" (5 x 64)\n");
+    }
+}
+
+/// Hito 41: un proceso (tests/spawn_check.rs, modo 7) lanza `rounds` hijos
+/// de uno en uno: lanzar uno que sale enseguida, esperar el aviso de su
+/// muerte, leer cómo terminó y soltar su registro. Devuelve lo que tardó
+/// en total, medido por él mismo con rdtime.
+fn spawnOnce(rounds: u64) u64 {
+    process.setLaunchable(0, .exit_arg);
+    defer process.setLaunchable(0, null);
+    const launcher = process.spawnWithOn(0, .spawn_check, 7 | rounds << 8, &.{
+        .{ .slot = 1, .kind = abi.FB_CAP_PROGRAM, .object = 0, .rights = send_right },
+        endpointGrant(3, 3, recv_right),
+    }) orelse @panic("no se pudo crear el lanzador de la medida");
+    thread.setParams(launcher, abi.FB_PRIO_NORMAL, abi.FB_SCHED_MAX_BUDGET);
+    const result = sleepUntilExit(launcher);
+    if (result.kind != .exited or result.value == 0 or result.value >= 1 << 48) @panic("el lanzador de la medida termino mal");
+    return result.value;
+}
+
+fn measureSpawns() void {
+    const rounds: u64 = 64;
+    var runs: [x_repeats]u64 = undefined;
+    for (&runs) |*run_| run_.* = spawnOnce(rounds);
+    uart.print("lanzar un hijo que sale y esperarlo (aviso y resultado): ");
+    printSpread(runs, rounds);
+    uart.print(" (5 x 64)\n");
+}
+
 pub fn runSmp(harts: u64) void {
     uart.print("benchmark con ");
     uart.printDecimal(harts);
@@ -1103,5 +1207,7 @@ pub fn runSmp(harts: u64) void {
     measureRegionMap();
     measureDisk(harts);
     measureFs();
+    measureDepartures();
+    measureSpawns();
     thread.setParams(0, abi.FB_PRIO_NORMAL, abi.FB_SCHED_DEFAULT_BUDGET);
 }

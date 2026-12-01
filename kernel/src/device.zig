@@ -150,7 +150,7 @@ pub fn onExternal() bool {
         if (d.irq != irq) continue;
         const endpoint = d.bound_endpoint orelse @panic("interrupcion sin driver");
         d.in_service = true;
-        return ipc.signal(endpoint);
+        return ipc.signal(endpoint, abi.FB_SIGNAL_IRQ);
     }
     @panic("interrupcion de una linea no habilitada");
 }
@@ -166,9 +166,7 @@ pub fn release(space: u64) void {
         const endpoint = d.bound_endpoint;
         d.bound_endpoint = null;
         updateLines();
-        if (endpoint) |e| {
-            if (abi.fb_ipc_clear_signal(e) != abi.FB_IPC_OK) @panic("no se pudo limpiar la senal");
-        }
+        if (endpoint) |e| ipc.forgetInterrupt(e);
         d.owner_space = 0;
         switch (index) {
             abi.FB_DEVICE_UART => uart.init(),

@@ -16,6 +16,7 @@
 #include <linux/futex.h>
 #include <sched.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -610,6 +611,92 @@ static void measure_handles(void) {
 }
 
 /*
+ * Clientes que se van (Hito 40). Un hijo abre N descriptores de un archivo,
+ * apunta el reloj y sale sin cerrarlos; el padre espera en waitpid, en la
+ * misma CPU. Se mide desde la salida hasta que el padre lo sabe: cerrar los
+ * descriptores y despertar al padre. En Fabianus, desde la salida del
+ * guardián hasta que el servidor ha soltado su fila y el hilo que mide se
+ * entera.
+ */
+#define EXIT_ROUNDS 64
+
+static void measure_exit_with_handles(void) {
+    volatile uint64_t *stamp = shared(4096);
+    const int counts[2] = {0, 16};
+    for (int which = 0; which < 2; which++) {
+        uint64_t total[REPEATS];
+        for (int i = 0; i < REPEATS; i++) {
+            total[i] = 0;
+            for (int round = 0; round < EXIT_ROUNDS; round++) {
+                pid_t child = fork();
+                if (child == 0) {
+                    for (int n = 0; n < counts[which]; n++) {
+                        if (open("/fs2/f00", O_RDONLY) < 0) _exit(1);
+                    }
+                    *stamp = rdtime();
+                    _exit(0);
+                }
+                int status = 0;
+                waitpid(child, &status, 0);
+                uint64_t end = rdtime();
+                if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                    printf("el hijo con descriptores fallo\n");
+                    return;
+                }
+                total[i] += end - *stamp;
+            }
+        }
+        printf("salir con %d descriptores abiertos, hasta que el padre lo sabe: ", counts[which]);
+        print_spread(total, EXIT_ROUNDS);
+        printf(" (%d x %d)\n", REPEATS, EXIT_ROUNDS);
+    }
+    fflush(stdout);
+}
+
+/*
+ * Procesos que crean procesos (Hito 41), como benchmark.measureSpawns en
+ * Fabianus: crear un hijo que sale enseguida y esperar a que termine,
+ * leyendo cómo terminó. El hijo es este mismo programa con un argumento
+ * que lo hace salir al empezar (un ejecutable estático, como los de
+ * Fabianus): con fork y execve, y con posix_spawn.
+ */
+#define SPAWN_ROUNDS 64
+
+extern char **environ;
+
+static void measure_spawn(void) {
+    char *argv[] = {"/init", "exit", NULL};
+    for (int how = 0; how < 2; how++) {
+        uint64_t total[REPEATS];
+        for (int i = 0; i < REPEATS; i++) {
+            uint64_t begin = rdtime();
+            for (int round = 0; round < SPAWN_ROUNDS; round++) {
+                pid_t child = -1;
+                if (how == 0) {
+                    child = fork();
+                    if (child == 0) {
+                        execve("/init", argv, environ);
+                        _exit(2);
+                    }
+                } else if (posix_spawn(&child, "/init", NULL, NULL, argv, environ) != 0) {
+                    child = -1;
+                }
+                int status = 0;
+                if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                    printf("el hijo que sale no salio bien\n");
+                    return;
+                }
+            }
+            total[i] = rdtime() - begin;
+        }
+        printf("%s un hijo que sale, y esperarlo: ", how == 0 ? "fork + execve de" : "posix_spawn de");
+        print_spread(total, SPAWN_ROUNDS);
+        printf(" (%d x %d)\n", REPEATS, SPAWN_ROUNDS);
+    }
+    fflush(stdout);
+}
+
+/*
  * Disco virtio-blk (Hito 34), como benchmark.measureDisk en Fabianus: leer y
  * escribir 4 KiB con O_DIRECT en los sectores 8i mod 2040, contando las
  * instrucciones de toda la máquina (instret, global con -icount). No con el
@@ -712,7 +799,9 @@ static void measure_disk(void) {
     }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    /* El hijo de measure_spawn: sale sin hacer nada más. */
+    if (argc > 1 && strcmp(argv[1], "exit") == 0) _exit(0);
     mkdir("/proc", 0555);
     mount("proc", "/proc", "proc", 0, NULL);
     char release[128] = "?";
@@ -742,6 +831,8 @@ int main(void) {
     measure_lookup();
     measure_directories();
     measure_handles();
+    measure_exit_with_handles();
+    measure_spawn();
     if (disk) measure_disk();
 
     printf("fin del benchmark de linux\n");

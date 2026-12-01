@@ -115,7 +115,7 @@ fn testReceiverQueries() void {
     expectEqual(abi.fb_cap_other_receiver(2, 2), 1);
     expectEqual(abi.fb_cap_other_receiver(2, 3), 0);
 
-    expectEqual(abi.fb_cap_clear(1), abi.FB_CAP_OK);
+    expectEqual(@import("selftest_ipc.zig").clearNoting(1), 0);
     expectEqual(abi.fb_cap_other_receiver(2, 2), 0);
     passed("el kernel sabe si un endpoint se queda sin servidor");
 }
@@ -164,10 +164,26 @@ fn testReplyRecvTakesNoCapability() void {
 fn testReplyRecvDeliversSignal() void {
     const id = start(.signal_taker, 0, &server_grants);
     const saved = riscv.disableInterruptsSaving();
-    if (ipc.signal(0)) @panic("no habia nadie a quien despertar");
+    if (ipc.signal(0, abi.FB_SIGNAL_IRQ)) @panic("no habia nadie a quien despertar");
     riscv.restoreInterrupts(saved);
-    expectExit(id, .signal_taker, 0);
+    expectExit(id, .signal_taker, abi.FB_SIGNAL_IRQ);
     passed("reply_recv entrega las senales");
+}
+
+/// Soltar el dispositivo de un endpoint olvida su interrupción pendiente,
+/// pero no el aviso de un cliente ido (Hito 40): ese sigue pendiente hasta
+/// que el servidor lo recibe, con su motivo en a1.
+fn testGoneSurvivesRelease() void {
+    const saved = riscv.disableInterruptsSaving();
+    if (ipc.signal(0, abi.FB_SIGNAL_IRQ)) @panic("no habia nadie a quien despertar");
+    ipc.notifyGone(0);
+    expectEqual(ipc.pendingReasons(0), abi.FB_SIGNAL_IRQ | abi.FB_SIGNAL_GONE);
+    ipc.forgetInterrupt(0);
+    expectEqual(ipc.pendingReasons(0), abi.FB_SIGNAL_GONE);
+    riscv.restoreInterrupts(saved);
+    expectExit(start(.signal_taker, 0, &server_grants), .signal_taker, abi.FB_SIGNAL_GONE);
+    expectEqual(ipc.pendingReasons(0), 0);
+    passed("soltar un dispositivo olvida su interrupcion pendiente, pero no el aviso de un cliente ido");
 }
 
 /// Al responder a uno con otro ya en cola, ninguno de los dos se queda esperando.
@@ -262,7 +278,7 @@ fn startAt(argument: u64, level: u64) u64 {
 fn sendGo() void {
     const saved = riscv.disableInterruptsSaving();
     defer riscv.restoreInterrupts(saved);
-    _ = ipc.signal(1);
+    _ = ipc.signal(1, abi.FB_SIGNAL_IRQ);
 }
 
 /// Tres llamadas aplazadas, de prioridad normal, baja y alta. El servidor
@@ -563,6 +579,7 @@ pub fn run() void {
     testClientArrivesFirst();
     testReplyRecvTakesNoCapability();
     testReplyRecvDeliversSignal();
+    testGoneSurvivesRelease();
     testReplyWithAnotherCallerQueued();
     testDeferGate();
     testDeferredReply();

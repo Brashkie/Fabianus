@@ -646,6 +646,16 @@ BEGIN fs_crash
     .incbin "fs_crash.bin"
 END fs_crash
 
+/* Procesos que crean procesos (Hito 41): un hijo que sale con su argumento
+   (llega en a0) y el lanzador de pruebas en Rust (tests/spawn_check.rs). */
+BEGIN exit_arg
+    SYS     FB_SYS_EXIT
+END exit_arg
+
+BEGIN spawn_check
+    .incbin "spawn_check.bin"
+END spawn_check
+
 /* Sin capabilities: el dispositivo y sus interrupciones están fuera de alcance. */
 BEGIN device_denied
     li      a0, 0
@@ -1535,7 +1545,8 @@ BEGIN bench_call_read
     SYS     FB_SYS_EXIT
 END bench_call_read
 
-/* Espera con reply_recv: la señal pendiente debe llegar como tal. */
+/* Espera con reply_recv: la señal pendiente debe llegar como tal. Sale con
+   sus motivos (a1, FB_SIGNAL_*), o con 0xff si llegó otra cosa. */
 BEGIN signal_taker
     li      s1, 256
 1:  SYS     FB_SYS_YIELD
@@ -1546,9 +1557,9 @@ BEGIN signal_taker
     bnez    a0, 2f
     li      t0, FB_MSG_SIGNAL
     bne     a5, t0, 2f
-    li      a0, 0
+    mv      a0, a1
     SYS     FB_SYS_EXIT
-2:  li      a0, 1
+2:  li      a0, 0xff
     SYS     FB_SYS_EXIT
 END signal_taker
 
@@ -2178,6 +2189,6 @@ END bench_disk
     .balign 8
     .global fb_user_program_table
 fb_user_program_table:
-    .irp name, hello,registers,spin,isolated,zerocheck,deputy,fault_csr,fault_sret,fault_load_kernel,fault_store_kernel,fault_jump_kernel,fault_store_text,fault_exec_stack,fault_stack_guard,fault_device,bench_syscall,bench_yield,no_caps,cap_rights,console_server,console_client,ping,pong,granter,grantee,ipc_sender,ipc_fifo_receiver,ipc_blocked,bench_ping,bench_pong,uart_driver,device_denied,device_rights,device_touch,device_holder,device_thief,device_exec,uart_client,uart_stopper,uart_reader,uart_loop_client,uart_loop_finish,device_irq_taker,uart_loop_on,bench_write,bench_driver_client,bench_loop_writer,bench_loop_reader,call_client,call_server,call_server_dies,call_expect_peer,send_expect_peer,call_checks,call_server_lost,call_long,call_server_pair,call_once,sched_set,sched_lower,defer_server,go_sender,reply_to_other,defer_then_die,defer_three,defer_then_serve,defer_wait,uart_call_reader,bench_call_read,bench_defer_reader,bench_defer_writer,latency_probe,call_forwarder,sleep_forever,signal_taker,bench_call,bench_serve,bench_xcall,bench_xserve,call_server_spin,shm_writer,shm_reader,shm_store,shm_map_status,shm_map_twice,shm_giver,shm_taker,bench_shm_produce,bench_shm_consume,bench_copy_produce,bench_copy_consume,bench_shm_map,disk_driver,disk_check,dma_status,bench_disk,fs_server,fs_check,fs_crash
+    .irp name, hello,registers,spin,isolated,zerocheck,deputy,fault_csr,fault_sret,fault_load_kernel,fault_store_kernel,fault_jump_kernel,fault_store_text,fault_exec_stack,fault_stack_guard,fault_device,bench_syscall,bench_yield,no_caps,cap_rights,console_server,console_client,ping,pong,granter,grantee,ipc_sender,ipc_fifo_receiver,ipc_blocked,bench_ping,bench_pong,uart_driver,device_denied,device_rights,device_touch,device_holder,device_thief,device_exec,uart_client,uart_stopper,uart_reader,uart_loop_client,uart_loop_finish,device_irq_taker,uart_loop_on,bench_write,bench_driver_client,bench_loop_writer,bench_loop_reader,call_client,call_server,call_server_dies,call_expect_peer,send_expect_peer,call_checks,call_server_lost,call_long,call_server_pair,call_once,sched_set,sched_lower,defer_server,go_sender,reply_to_other,defer_then_die,defer_three,defer_then_serve,defer_wait,uart_call_reader,bench_call_read,bench_defer_reader,bench_defer_writer,latency_probe,call_forwarder,sleep_forever,signal_taker,bench_call,bench_serve,bench_xcall,bench_xserve,call_server_spin,shm_writer,shm_reader,shm_store,shm_map_status,shm_map_twice,shm_giver,shm_taker,bench_shm_produce,bench_shm_consume,bench_copy_produce,bench_copy_consume,bench_shm_map,disk_driver,disk_check,dma_status,bench_disk,fs_server,fs_check,fs_crash,exit_arg,spawn_check
     .quad   \name\()_start, \name\()_end
     .endr

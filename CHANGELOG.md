@@ -17,6 +17,262 @@ experimental evidence.
 
 ---
 
+## Milestone 41 — Processes that create processes
+
+- **Goal:** until now only the kernel created processes, and it chose every
+  badge by hand. If a new process got the badge of one that had just died
+  before the server handled the notice, the server would take the new
+  client for the old one (the first limit of milestone 40). Linux lets any
+  process `fork` and `exec`. Now a process can create others, give them
+  part of its authority, and give each one a badge that no capability ever
+  carried.
+- **Creating a process (`FB_SYS_SPAWN`, 23):**
+  - It needs a `Program` capability with `Send`: the kernel decides which
+    images can be launched (`FB_PROGRAMS`, 4), and no capability means no
+    child.
+  - The request lists, for each capability the child receives, the
+    parent's slot, the child's slot, the rights and an optional
+    `FB_SPAWN_MINT`. Without it the child gets a copy with the same badge
+    and the parent's rights or fewer (`Give`). With it, the parent's slot
+    must be an endpoint with `Grant`, and the copy carries a new badge
+    (`Mint`).
+  - All or nothing: everything that can be checked is checked before
+    anything is created, and the child is undone if memory or threads run
+    out. A refused request leaves no trace.
+  - The parent receives a `Process` capability naming the child. With
+    `Recv` it reads how the child ended (`FB_SYS_PROC_STATUS`, 24: exited
+    with a code, faulted with `scause`, or killed). With `Send` it kills it
+    (`FB_SYS_PROC_KILL`, 25), even while it waits. If the parent asked, the
+    kernel signals one of its endpoints when the child dies
+    (`FB_SIGNAL_CHILD`).
+  - A dead child stays as a zombie, holding only its result (its memory is
+    already free), while some `Process` capability names it, as in Linux
+    until `waitpid`. Deleting the last one, or the parent dying, releases
+    it. There are 4 records (`FB_PROC_RECORDS`): with 4 zombies, a fifth
+    child waits until one is released. A child whose parent dies keeps
+    running.
+- **New badges (kernel):** badges given by the kernel (`Grant_Badged`) are
+  below `FB_BADGE_MINTED_FIRST` (2^63). New badges come from a counter
+  that starts there and only goes up; `Mint` hands out its value and raises
+  it.
+- **Proved in SPARK** (`Cap_Core`):
+  - every capability carries a badge below the counter (`Badges_Below`).
+    This holds at start (`Initial_Condition`) and every operation keeps it
+    without lowering the counter (`Fresh_Kept`): `Grant`, `Grant_Badged`,
+    `Derive`, `Transfer`, `Give`, `Mint` and `Delete_Noting`;
+  - `Mint` changes only the slot it fills, with the same endpoint as its
+    origin, rights the origin has, an origin with `Grant` (`Minted`), and
+    the counter's value as badge, which no capability carried;
+  - `Lemma_Never_Reused`: in any history of operations that keep
+    `Fresh_Kept`, the badge `Mint` would hand out at any moment was carried
+    by no capability at that moment or any earlier one. A server can never
+    mistake a new client for one that left, even before handling the
+    notice;
+  - `Give` keeps the authority theorem (`Covered`), and `Give` and `Mint`
+    only fill empty slots (`Adds_Only`), so milestone 40's
+    `Lemma_No_Lost_Notice` covers them too.
+- **Tests:**
+  - kernel: 6000 random grants, derivations, copies to other processes,
+    new badges and deletions with random rights, against a separate model:
+    each new badge equals the counter and is higher than every badge seen
+    before, only `Mint` moves the counter, and every badge stays below it;
+  - from user space (`tests/spawn_check.rs`, in Rust): a child that exits
+    with its argument; no child without a `Program` capability with
+    `Send`, for a notice endpoint without `Recv`, for rights the parent
+    lacks or a new badge without `Grant`, and malformed requests are
+    refused without leaving anything; two children with new badges talk to
+    the parent, which tells them apart, and their badges die with them;
+    killing (not with a copy without `Send`), a fault with its `scause`,
+    zombies that fill the 4 records, and a grandchild created by a child
+    with a badge drawn from its own, which outlives its parent;
+  - a parent that dies without releasing its zombie child releases it;
+  - through the file system server: a launcher creates 13 clients with new
+    badges, one after another, each starting as soon as the previous one
+    dies, without waiting for the server to handle the notice. Each of the
+    12 holders opens its 16 handles in a row of its own. With reused
+    badges, a new holder would inherit the full row of the dead one.
+
+- **Measurements** (`-icount`, 4 harts, median of 5 runs of 64; Linux 6.12
+  in the same QEMU, on the same CPU):
+
+  | Create a child that exits at once and wait for it | Time |
+  |---|---|
+  | Fabianus (`SPAWN`, then the child notice) | 15935 ns |
+  | Linux, `fork` + `execve` + `waitpid` | 884435 ns |
+  | Linux, `posix_spawn` + `waitpid` | 238798 ns |
+
+  - Fabianus: from the parent's `SPAWN` (one capability given) until the
+    parent has received the notice that the child exited and read its
+    result. It includes creating the address space, mapping the image,
+    copying the capability, running the child and destroying it. Linux:
+    the child runs `/init exit`, which calls `_exit(0)` at once.
+  - The comparison favors Fabianus by construction: its images are small
+    and already in memory, while `execve` reads and loads an ELF file and
+    sets up a full process. It compares the whole path a parent sees, not
+    equal amounts of work.
+  - A process exiting got about 140 ns slower (9709 ns with no handle,
+    10570 ns with 16; Linux 89789 and 79409 ns in this run): every deleted
+    capability now looks for a zombie it may release, and every death
+    closes its record. Nothing else changed: open and close 6668 ns,
+    `STAT` 2787 ns, reading 4 KiB 8320 instructions, rewriting 4 KiB 13955,
+    creating and deleting a file 21234, renaming 13168.
+
+- **Verification:**
+  - full proof from scratch with nothing pending: 3088 checks
+    (2986 in milestone 40);
+  - 154 self-tests (four new) with 1 and 4 harts, in Debug and optimized
+    builds, and with `-icount`: 8 of 8 serial boots with each;
+  - real kills: 400 QEMU kills at random moments (23,892 complete rounds
+    of the workload before them): all 400 disks were in a state of the
+    workload, and all 22 states appeared;
+  - stress: 4 QEMU at once, 12 rounds with 1 hart and 12 with 4 harts:
+    48 of 48 with each.
+- **Mutations:**
+  - runtime: 99 of 99 caught. New (25): launching without a `Program`
+    capability; a notice endpoint without `Recv`; repeated child slots;
+    unchecked flags; `Mint` asking for `Send` instead of `Grant`, from any
+    kind of capability, overwriting an occupied slot, not raising the
+    counter, or always handing out the first badge; `Give` ignoring rights
+    or losing the badge; the kernel granting badges in the minted range;
+    the counter starting at 1; the parent's `Process` capability without
+    `Recv`; a dead child not staying as a zombie, or dying without a
+    notice; zombies never released, not released by deleting, or released
+    while a copy remains; the status of a living child not saying so,
+    giving `stval` instead of the code, or confusing a fault with a kill;
+    killing with only `Recv`, or killing that does not kill; and reading
+    the request without skipping its header. The 74 of milestones 35-40
+    again.
+  - SPARK: 13 of 13 new ones rejected by the proof: the 9 of the list above
+    that change `Cap_Core`, `Badges_Ok` always saying yes, `Delete_Noting`
+    leaving a badge above the counter, `Mint` lowering the counter, and
+    `Mint` changing a second slot.
+  - regression: the 9 of milestone 34 (disk driver, DMA, PMP) caught again.
+- **Limits:**
+  - A process can launch only the images the kernel lists (4); there is no
+    loading of programs from the file system yet.
+  - At most 4 processes exist at once, as before, and 4 records for
+    children created by processes.
+  - Badges given by the kernel itself (`Grant_Badged`) are chosen by the
+    kernel; they are below the minted range, so they never collide with a
+    new badge, but two kernel grants can still share one on purpose.
+
+## Milestone 40 — Clients that leave without saying goodbye
+
+- **Goal:** in milestone 39, a client that died without `DETACH` kept its
+  row of handles until the server stopped, and with 4 rows a fifth client
+  could wait forever. Linux closes a process's descriptors when it exits.
+  Now the kernel tells a server when the last capability carrying a
+  client's badge disappears, and the server releases everything that
+  client had open.
+- **Notices (kernel):**
+  - Capabilities now leave the system through one operation only,
+    `Delete_Noting`: deleting a capability from user space, and a process
+    dying, which empties its slots one by one. `Delete` and `Clear` were
+    removed from `Cap_Core`.
+  - `Delete_Noting` reports the endpoint whose last capability with that
+    badge just died, and only then. A copy elsewhere (derived or
+    transferred) keeps the badge alive.
+  - The kernel then signals that endpoint. A signal now says why in `a1`:
+    `FB_SIGNAL_IRQ` (an interrupt) and `FB_SIGNAL_GONE` (a client left).
+    Several reasons merge into one signal while nobody receives it.
+    Releasing a device forgets its pending interrupt, but not a pending
+    notice.
+  - A new system call, `FB_SYS_BADGE_LIVE` (22), tells whoever can receive
+    on an endpoint whether some capability to it still carries a badge.
+- **Server:** on `FB_SIGNAL_GONE`, the file system server asks for each
+  client row whether its badge is still alive, and releases the rows of
+  those that are gone, as a `DETACH`. A notice raised before a client's
+  request is always handled before it: the kernel delivers a pending
+  signal before any message.
+- **Proved in SPARK** (`Cap_Core`):
+  - `Delete_Noting` changes only the slot it empties
+    (`Removes_One`), and it notices exactly when the last capability with
+    that badge to that endpoint died (`Dies`): it never misses one and
+    never reports one that is still alive.
+  - `Grant`, `Grant_Badged`, `Derive` and `Transfer` only fill empty
+    slots (`Adds_Only`).
+  - `Lemma_No_Lost_Notice`: in any history of such steps, if a badge to an
+    endpoint was alive at the start and is not at the end, some step
+    noticed that endpoint. No notice is lost.
+  - `Badge_Live_At` (behind `FB_SYS_BADGE_LIVE`) answers exactly whether
+    some capability to the endpoint carries the badge.
+- **Tests:**
+  - kernel: 6000 random grants, derivations, transfers and deletions over
+    the capabilities of the 4 processes, checked after each step against a
+    separate model: deleting notices its endpoint exactly when the last
+    capability with its badge dies, `Badge_Live_At` agrees with the model,
+    and no badge dies without a notice;
+  - kernel: releasing a device forgets its interrupt but not a pending
+    notice, which then arrives with its reason in `a1`;
+  - through the server: a client copies its capability and deletes the
+    original, and keeps its row and handles; deleting the copy releases
+    the row, and a fifth client that was waiting gets it; the other clients
+    are not affected; a deleted slot can no longer talk to the server; a
+    client cannot ask whether a badge is alive (it needs `Recv`);
+  - through the server: three processes holding 16 handles each die, by
+    exiting, by a fault and killed while asleep, and a fourth stays alive.
+    Three more clients fit, not four; after the fourth is killed, four fit.
+    Clients that exit without `DETACH` leave nothing behind either.
+- **Measurements** (`-icount`, 4 harts, median of 5 runs of 64; Linux 6.12
+  in the same QEMU, on the same CPU):
+
+  | A process exits, until the other side knows | Fabianus | Linux |
+  |---|---|---|
+  | With no handle open | 9565 ns | 95914 ns |
+  | With 16 handles open | 10429 ns | 80359 ns |
+
+  - Fabianus: from the client's `exit` until the server has released its
+    row and is waiting again, and the measuring thread (low priority, like
+    a parent in `waitpid`) runs. It includes emptying the 16 capability
+    slots, the notice, one `BADGE_LIVE` per row and the release. Linux:
+    from the child's `_exit` until `waitpid` returns in the parent.
+  - The Linux figure is dominated by the rest of exiting a forked process:
+    16 descriptors cost nothing visible, and exiting with them was even
+    faster than without them in both orders (80292 and 96112 ns with 16
+    first). Fabianus processes are much smaller, so this compares the whole
+    path, not the closing alone. In Fabianus, 16 open handles add 864 ns:
+    the row to release and one more question to the kernel.
+  - Nothing else got slower: open and close 6669 ns (6667 in milestone 39),
+    `STAT` 2787 ns (2785), reading 4 KiB 8380 instructions, rewriting 4 KiB
+    14191.
+
+- **Verification:**
+  - full proof from scratch with nothing pending: 2986 checks
+    (2918 in milestone 39);
+  - 150 self-tests (three new) with 1 and 4 harts, in Debug and optimized
+    builds, and with `-icount`: 8 of 8 serial boots with each;
+  - real kills: 400 QEMU kills at random moments (20,583 complete rounds
+    of the workload before them): all 400 disks were in a state of the
+    workload, and all 22 states appeared;
+  - stress: 4 QEMU at once, 12 rounds with 1 hart and 12 with 4 harts:
+    48 of 48 with each.
+- **Mutations:**
+  - runtime: 74 of 74 caught. New (17): deleting through the system call,
+    or a process dying, without a notice; the server ignoring the notice,
+    or releasing rows whose badge is still alive; `BADGE_LIVE` with only
+    `Send`, or asking about the slot number instead of the endpoint; a
+    signal losing its reason, or not merging reasons; releasing a device
+    erasing a pending notice; `Delete_Noting` never noticing, noticing
+    while another copy is alive, or noticing capabilities without a badge;
+    `Live` ignoring the badge or skipping the last process;
+    `Badge_Live_At` saying "alive" for an endpoint out of range; and
+    `Derive` and `Transfer` overwriting an occupied slot. The 57 of
+    milestones 35-39 again. One mutation did not compile the first time
+    (an unused discard) and was rewritten and run again.
+  - SPARK: 10 of 10 new ones rejected by the proof: the 8 of the list above
+    that change `Cap_Core`, `Delete_Noting` emptying a second slot, and
+    `Grant_Badged` overwriting an occupied slot.
+  - regression: the 9 of milestone 34 (disk driver, DMA, PMP) caught again.
+- **Limits:**
+  - The kernel must not reuse a badge. If a new process got the badge of
+    one that just died before the server handled the notice, the server
+    would see it alive and keep the old row for the new client. The
+    kernel's own tests give each process a new badge.
+  - The notice names the endpoint, not the badge: the server asks about
+    each of its rows (4 system calls at most).
+  - Two capabilities with the same badge are still the same client for
+    the server, wherever they are.
+
 ## Milestone 39 — Handles that belong to one client
 
 - **Goal:** in milestone 38 a handle was the table entry and its

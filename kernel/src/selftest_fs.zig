@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Autopruebas del sistema de archivos (Hito 35; directorios, Hito 37;
-//! generaciones, Hito 38; manejadores por cliente, Hito 39): los núcleos
+//! generaciones, Hito 38; manejadores por cliente, Hito 39; clientes que se
+//! van, Hito 40): los núcleos
 //! demostrados en SPARK (fs_core y fs_handles), llamados directamente, y el
 //! servidor de archivos en Rust entre sus clientes y el driver del disco.
 
 const abi = @import("abi.zig").c;
 const device = @import("device.zig");
+const ipc = @import("ipc.zig");
 const process = @import("process.zig");
 const riscv = @import("riscv.zig");
 const region = @import("region.zig");
@@ -17,6 +19,7 @@ const uart = @import("uart.zig");
 
 const send: u64 = abi.FB_RIGHT_SEND;
 const recv: u64 = abi.FB_RIGHT_RECV;
+const grant: u64 = abi.FB_RIGHT_GRANT;
 
 const files = abi.FB_FS_FILES;
 const blocks = abi.FB_FS_BLOCKS;
@@ -924,14 +927,21 @@ const badge_crash: u64 = 0x39_c000;
 /// El cliente de prueba hace de cinco clientes (las marcas A..E) y de uno
 /// sin marca, con el mismo endpoint.
 fn startClient(argument: u64, data: u64) u64 {
+    return startClientWith(argument, data, badge_check);
+}
+
+/// Con las marcas desde `base`. Un cliente que sigue a otro que acaba de
+/// morir necesita marcas nuevas: si no, el servidor podría ver vivas las
+/// del muerto al atender su aviso, y serían el mismo cliente.
+fn startClientWith(argument: u64, data: u64, base: u64) u64 {
     return spawnOrPanic(0, .fs_check, argument, &.{
-        selftest_ipc.badged(0, requests_endpoint, send, badge_check),
+        selftest_ipc.badged(0, requests_endpoint, send, base),
         regionCap(1, data, send | recv),
-        selftest_ipc.badged(2, requests_endpoint, send, badge_check + 1),
+        selftest_ipc.badged(2, requests_endpoint, send, base + 1),
         selftest_ipc.endpoint(3, requests_endpoint, send),
-        selftest_ipc.badged(4, requests_endpoint, send, badge_check + 2),
-        selftest_ipc.badged(5, requests_endpoint, send, badge_check + 3),
-        selftest_ipc.badged(6, requests_endpoint, send, badge_check + 4),
+        selftest_ipc.badged(4, requests_endpoint, send, base + 2),
+        selftest_ipc.badged(5, requests_endpoint, send, base + 3),
+        selftest_ipc.badged(6, requests_endpoint, send, base + 4),
     });
 }
 
@@ -984,6 +994,157 @@ fn testFileSystemThroughServer(harts: u64) void {
         "sistema de archivos en Rust con nucleo SPARK (driver en otro hart): crear, escribir, leer, borrar, directorios, renombrar, generaciones, manejadores de cada cliente, llenar y montar de nuevo"
     else
         "sistema de archivos en Rust con nucleo SPARK: crear, escribir, leer, borrar, directorios, renombrar, generaciones, manejadores de cada cliente, llenar y montar de nuevo");
+}
+
+// ---------------------------------------------------------------------------
+// Clientes que se van (Hito 40).
+
+const badge_holder: u64 = 0x40_d000;
+
+/// Un guardián: abre "hold" 16 veces con su propia marca y muere como diga
+/// `how` (tests/fs_check.rs). El hueco 2 es una capability de sobra que
+/// borra cuando ya los tiene abiertos.
+fn startHolder(how: u64, badge: u64, data: u64) u64 {
+    return spawnOrPanic(0, .fs_check, 0x20 | how << 8 | abi.FB_FS_MAX_OPEN << 16, &.{
+        selftest_ipc.badged(0, requests_endpoint, send, badge),
+        regionCap(1, data, send | recv),
+        selftest_ipc.console(2),
+    });
+}
+
+fn expectEnd(id: u64, kind: process.Kind, what: []const u8) void {
+    const result = waitDone(id);
+    if (result.kind != kind) {
+        uart.print(what);
+        uart.print(": tipo ");
+        uart.print(@tagName(result.kind));
+        uart.print(", valor ");
+        uart.printHex(result.value);
+        uart.print("\n");
+        @panic("un guardian termino de otra forma");
+    }
+}
+
+/// Espera a que el guardián tenga sus manejadores abiertos y duerma.
+fn waitHolding(id: u64) void {
+    const limit = timer.now() + 60 * abi.FB_TIMEBASE_HZ;
+    riscv.enableInterrupts();
+    defer riscv.disableInterrupts();
+    while (abi.fb_cap_held(process.spaceOf(id), 2) != 0 or thread.state(id) != abi.FB_THREAD_BLOCKED) {
+        if (!thread.isAlive(id)) @panic("el guardian murio antes de tiempo");
+        if (timer.now() > limit) @panic("el guardian no abrio sus manejadores");
+        thread.yield();
+    }
+}
+
+/// Un cliente que muere sin despedirse no se queda con su fila: el kernel
+/// avisa al servidor cuando muere la última capability con su marca, de
+/// cualquier forma que muera (sale, lo matan, falla), y el servidor suelta
+/// todo lo suyo. Con 4 filas, sin el aviso los siguientes clientes no
+/// cabrían. Un cliente vivo, en cambio, conserva la suya.
+fn testClientsThatLeave(harts: u64) void {
+    const notices_before = ipc.goneNotices();
+    const frames_before = selftest_user.poisonFreeFrames();
+    const queue = createOrPanic(1);
+    const meta = createOrPanic(abi.FB_FS_META_PAGES);
+    const data = createOrPanic(client_pages);
+    const far = harts - 1;
+    const driver = spawnOrPanic(far, .disk_driver, 0, &.{
+        selftest_ipc.endpoint(0, 0, recv),
+        .{ .slot = 1, .kind = abi.FB_CAP_DEVICE, .object = abi.FB_DEVICE_DISK, .rights = send | recv },
+        selftest_ipc.endpoint(2, 1, recv),
+        regionCap(3, queue, send | recv),
+        regionCap(4, meta, send | recv),
+        regionCap(5, data, send | recv),
+    });
+    const server = startServer(far, meta, data);
+
+    // Formatea y crea "hold"; sale sin despedirse.
+    expectExit(startClientWith(5, data, badge_holder + 0x10), "cliente que prepara los guardianes");
+    // Tres guardianes con 16 manejadores cada uno mueren: saliendo, por un
+    // fallo y matados mientras duermen.
+    expectEnd(startHolder(0, badge_holder + 1, data), .exited, "guardian que sale");
+    expectEnd(startHolder(2, badge_holder + 2, data), .faulted, "guardian que falla");
+    const killed = startHolder(1, badge_holder + 3, data);
+    waitHolding(killed);
+    process.requestKill(killed);
+    expectEnd(killed, .killed, "guardian matado");
+    // Uno sigue vivo con su fila.
+    const alive = startHolder(1, badge_holder + 4, data);
+    waitHolding(alive);
+    // Caben tres clientes más, no cuatro.
+    expectExit(startClientWith(6, data, badge_holder + 0x20), "cliente con un guardian vivo");
+    process.requestKill(alive);
+    expectEnd(alive, .killed, "ultimo guardian");
+    // Ya caben cuatro: ni el guardián ni el cliente anterior dejaron nada.
+    expectExit(startClientWith(7, data, badge_holder + 0x30), "cliente tras morir todos");
+    expectExit(server, "servidor de los guardianes");
+    expectExit(driver, "driver de los guardianes");
+
+    region.release(queue);
+    region.release(meta);
+    region.release(data);
+    // Cinco marcas por cliente y una por guardián, al morir cada uno.
+    if (ipc.goneNotices() - notices_before < 3 * 5 + 4) @panic("faltan avisos de clientes idos");
+    if (selftest_user.poisonFreeFrames() != frames_before) @panic("los guardianes perdieron marcos");
+    passed("clientes que mueren sin despedirse (salir, matado, fallo, 16 manejadores abiertos): el kernel avisa al servidor y este suelta sus filas; uno vivo conserva la suya");
+}
+
+// ---------------------------------------------------------------------------
+// Clientes creados por un proceso (Hito 41).
+
+/// Clientes que lanza el lanzador, uno tras otro.
+const launched_holders: u64 = 12;
+/// El endpoint propio del lanzador, donde le avisan de sus hijos muertos.
+const launcher_home: u64 = 3;
+const badge_launched: u64 = 0x41_b000;
+
+/// Un lanzador (tests/spawn_check.rs, modo 6) crea clientes del servidor
+/// con marcas nuevas: uno formatea y crea "hold" y doce guardianes abren
+/// "hold" 16 veces y salen sin despedirse. Cada uno empieza en cuanto el
+/// anterior muere, sin esperar a que el servidor atienda su aviso: con
+/// marcas que se repitieran, el nuevo heredaría la fila llena del muerto.
+fn testLaunchedClients(harts: u64) void {
+    const notices_before = ipc.goneNotices();
+    const frames_before = selftest_user.poisonFreeFrames();
+    const queue = createOrPanic(1);
+    const meta = createOrPanic(abi.FB_FS_META_PAGES);
+    const data = createOrPanic(client_pages);
+    const far = harts - 1;
+    const driver = spawnOrPanic(far, .disk_driver, 0, &.{
+        selftest_ipc.endpoint(0, 0, recv),
+        .{ .slot = 1, .kind = abi.FB_CAP_DEVICE, .object = abi.FB_DEVICE_DISK, .rights = send | recv },
+        selftest_ipc.endpoint(2, 1, recv),
+        regionCap(3, queue, send | recv),
+        regionCap(4, meta, send | recv),
+        regionCap(5, data, send | recv),
+    });
+    const server = startServer(far, meta, data);
+
+    process.setLaunchable(0, .fs_check);
+    const launcher = spawnOrPanic(0, .spawn_check, 6 | launched_holders << 8, &.{
+        .{ .slot = 1, .kind = abi.FB_CAP_PROGRAM, .object = 0, .rights = send },
+        selftest_ipc.endpoint(3, launcher_home, recv),
+        // Sin marca: el lanzador no habla con el servidor, solo da marcas nuevas.
+        selftest_ipc.endpoint(4, requests_endpoint, send | grant),
+        regionCap(5, data, send | recv),
+        selftest_ipc.console(6),
+    });
+    expectExit(launcher, "lanzador de clientes");
+    process.setLaunchable(0, null);
+    expectExit(startClientWith(8, data, badge_launched), "cliente que para los clientes lanzados");
+    expectExit(server, "servidor de los clientes lanzados");
+    expectExit(driver, "driver de los clientes lanzados");
+
+    region.release(queue);
+    region.release(meta);
+    region.release(data);
+    ipc.clearSignal(launcher_home);
+    // Una marca nueva por cliente lanzado, al morir cada uno.
+    if (ipc.goneNotices() - notices_before < launched_holders + 1) @panic("faltan avisos de clientes lanzados");
+    if (process.recordsInUse() != 0) @panic("quedan registros de clientes lanzados");
+    if (selftest_user.poisonFreeFrames() != frames_before) @panic("los clientes lanzados perdieron marcos");
+    passed("un lanzador crea 13 clientes del servidor con marcas nuevas, uno tras otro sin esperar a que el servidor suelte al anterior: cada guardian abre sus 16 manejadores en una fila propia");
 }
 
 // ---------------------------------------------------------------------------
@@ -1168,6 +1329,8 @@ pub fn run(harts: u64) void {
     testHandles();
     testClientHandles();
     testFileSystemThroughServer(harts);
+    testClientsThatLeave(harts);
+    testLaunchedClients(harts);
     testCrashConsistency(harts);
 }
 

@@ -17,6 +17,11 @@
 //! se lo enviaron (Cap_Core.Badge_Of; 0 en una señal). Solo el kernel pone
 //! marcas, así que un servidor sabe qué cliente le habla.
 //!
+//! Una señal (FB_MSG_SIGNAL) lleva en a1 sus motivos (FB_SIGNAL_*), que se
+//! juntan mientras nadie la recibe: una interrupción del dispositivo unido
+//! al endpoint, o el aviso de que murió la última capability del endpoint
+//! con alguna marca (Hito 40, `notifyGone`).
+//!
 //! Quien recibe una llamada lo sabe por FB_MSG_CALL en a5. Puede contestar ya o
 //! aplazarla con defer, que devuelve en a1 el cliente; más tarde la contesta con
 //! reply_to(cliente=a0, mensaje=a1..a4). Mientras tanto puede recibir otras.
@@ -47,6 +52,11 @@ var sent_badge = [_]u64{0} ** thread.max_threads;
 /// Servidores que pueden tener respuestas aplazadas. Solo dice dónde buscar: la
 /// búsqueda lo borra cuando ya no queda ninguna.
 var deferring = [_]bool{false} ** thread.max_threads;
+
+/// Motivos de la señal pendiente de cada endpoint (FB_SIGNAL_*). SPARK
+/// (Ipc_Core.Signals) dice si hay una; aquí, por qué.
+var signal_reasons = [_]u64{0} ** abi.FB_IPC_ENDPOINTS;
+var gone_count: u64 = 0;
 var readopted_count: u64 = 0;
 var deferred_count: u64 = 0;
 
@@ -198,9 +208,10 @@ fn deliver(sender: *abi.fb_trap_frame, sender_id: u64, receiver: *abi.fb_trap_fr
     }
 }
 
-fn deliverSignal(receiver: *abi.fb_trap_frame) void {
+fn deliverSignal(receiver: *abi.fb_trap_frame, endpoint: u64) void {
     receiver.regs[a0] = 0;
-    receiver.regs[a1] = 0;
+    receiver.regs[a1] = signal_reasons[endpoint];
+    signal_reasons[endpoint] = 0;
     receiver.regs[a2] = 0;
     receiver.regs[a3] = 0;
     receiver.regs[a4] = 0;
@@ -280,7 +291,7 @@ pub fn recv(frame: *abi.fb_trap_frame) u64 {
     if (peer == abi.FB_IPC_INVALID) return abi.FB_ERR_INVALID;
     if (peer == abi.FB_IPC_QUEUED) return wait(frame, id);
     if (peer == abi.FB_IPC_SIGNAL) {
-        deliverSignal(frame);
+        deliverSignal(frame, endpoint);
         return 0;
     }
 
@@ -427,7 +438,7 @@ pub fn replyRecv(frame: *abi.fb_trap_frame) u64 {
     if (answered) release(id, caller);
     if (peer == abi.FB_IPC_INVALID) return abi.FB_ERR_INVALID;
     if (peer == abi.FB_IPC_SIGNAL) {
-        deliverSignal(frame);
+        deliverSignal(frame, endpoint);
         return 0;
     }
 
@@ -435,15 +446,69 @@ pub fn replyRecv(frame: *abi.fb_trap_frame) u64 {
     return frame.regs[a0];
 }
 
-/// Avisa de una interrupción. Devuelve si despertó a un receptor.
-pub fn signal(endpoint: u64) bool {
+/// Señala el endpoint por `reason` (FB_SIGNAL_*). Devuelve si despertó a un
+/// receptor; si no, la señal queda pendiente con sus motivos.
+pub fn signal(endpoint: u64, reason: u64) bool {
+    if (endpoint >= abi.FB_IPC_ENDPOINTS) @panic("senal a un endpoint invalido");
+    signal_reasons[endpoint] |= reason;
     const peer = abi.fb_ipc_signal(endpoint);
     if (peer == abi.FB_IPC_INVALID) @panic("senal a un endpoint invalido");
     if (peer == abi.FB_IPC_QUEUED) return false;
 
-    deliverSignal(takeWaiting(peer));
+    deliverSignal(takeWaiting(peer), endpoint);
     thread.unblock(peer);
     return true;
+}
+
+/// El dispositivo unido al endpoint se quedó sin dueño: su interrupción
+/// pendiente ya no cuenta. Un aviso de cliente ido sí sigue pendiente.
+pub fn forgetInterrupt(endpoint: u64) void {
+    signal_reasons[endpoint] &= ~@as(u64, abi.FB_SIGNAL_IRQ);
+    if (signal_reasons[endpoint] != 0) return;
+    if (abi.fb_ipc_clear_signal(endpoint) != abi.FB_IPC_OK) @panic("no se pudo limpiar la senal");
+}
+
+/// Murió la última capability del endpoint con alguna marca (Hito 40): su
+/// servidor debe saber que ese cliente no volverá. Toma el global si hace
+/// falta (al crear un proceso que falla, nadie lo tiene).
+pub fn notifyGone(endpoint: u64) void {
+    kernel_lock.enter();
+    defer kernel_lock.leave();
+    gone_count += 1;
+    _ = signal(endpoint, abi.FB_SIGNAL_GONE);
+}
+
+/// Avisos de clientes idos desde el arranque.
+pub fn goneNotices() u64 {
+    return gone_count;
+}
+
+var child_count: u64 = 0;
+
+/// Murió un proceso creado por otro (Hito 41): quien lo creó lo sabrá por
+/// este endpoint.
+pub fn notifyChild(endpoint: u64) void {
+    kernel_lock.enter();
+    defer kernel_lock.leave();
+    child_count += 1;
+    _ = signal(endpoint, abi.FB_SIGNAL_CHILD);
+}
+
+/// Avisos de hijos muertos desde el arranque.
+pub fn childNotices() u64 {
+    return child_count;
+}
+
+/// Olvida la señal pendiente del endpoint, para que una prueba no deje
+/// avisos a la siguiente.
+pub fn clearSignal(endpoint: u64) void {
+    signal_reasons[endpoint] = 0;
+    if (abi.fb_ipc_clear_signal(endpoint) != abi.FB_IPC_OK) @panic("no se pudo limpiar la senal");
+}
+
+/// Motivos pendientes de la señal de un endpoint, para las pruebas.
+pub fn pendingReasons(endpoint: u64) u64 {
+    return signal_reasons[endpoint];
 }
 
 fn failWaiter(id: u64) void {

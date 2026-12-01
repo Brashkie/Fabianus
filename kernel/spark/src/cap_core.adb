@@ -1,7 +1,7 @@
 --  SPDX-License-Identifier: GPL-3.0-or-later
 package body Cap_Core with
   SPARK_Mode,
-  Refined_State => (State => Store)
+  Refined_State => (State => (Store, Counter))
 is
    Empty : constant Cap :=
      (Kind => None, Object => 0, Send => False, Recv => False, Grant => False,
@@ -9,7 +9,12 @@ is
 
    Store : Cap_Store := (others => (others => (None, 0, False, False, False, 0)));
 
+   --  La marca que dará el próximo Mint (Hito 41). Solo sube.
+   Counter : U64 := Minted_First;
+
    function Snapshot return Cap_Store is (Store);
+
+   function Next_Snapshot return U64 is (Counter);
 
    function Valid_Rights (Rights : U64) return Boolean is (Rights <= 7);
 
@@ -114,6 +119,141 @@ is
       Lemma_Only_Removed (B, B);
    end Lemma_Unchanged;
 
+   --  Una capability que mantiene viva la marca.
+   procedure Lemma_Witness_Live
+     (S : Cap_Store; Object : Object_Id; Badge : U64; P : out Proc_Id; T : out Slot_Id)
+   with
+     Ghost,
+     Global => null,
+     Pre    => Badge_Live (S, Object, Badge),
+     Post   => Badged_To (S (P) (T), Object, Badge)
+   is
+   begin
+      for Q in Proc_Id loop
+         for U in Slot_Id loop
+            if Badged_To (S (Q) (U), Object, Badge) then
+               P := Q;
+               T := U;
+               return;
+            end if;
+            pragma Loop_Invariant
+              (for all V in Slot_Id'First .. U => not Badged_To (S (Q) (V), Object, Badge));
+         end loop;
+         pragma Loop_Invariant
+           (for all R in Proc_Id'First .. Q =>
+              (for all V in Slot_Id => not Badged_To (S (R) (V), Object, Badge)));
+      end loop;
+      --  No se llega: Pre dice que hay una.
+      P := Proc_Id'First;
+      T := Slot_Id'First;
+   end Lemma_Witness_Live;
+
+   procedure Lemma_Step_Notice
+     (After, Before : Cap_Store;
+      P             : Proc_Id;
+      S             : Slot_Id;
+      Notice        : U64;
+      Object        : Object_Id;
+      Badge         : U64)
+   is
+      Q : Proc_Id;
+      T : Slot_Id;
+   begin
+      Lemma_Witness_Live (Before, Object, Badge, Q, T);
+      --  Esa capability ya no está en After.
+      pragma Assert (not Badged_To (After (Q) (T), Object, Badge));
+      if Adds_Only (After, Before) then
+         --  Un paso que solo añade la habría conservado.
+         pragma Assert (After (Q) (T) = Before (Q) (T));
+      else
+         pragma Assert (Removes_One (After, Before, P, S, Notice));
+         --  Lo único que cambió es (P, S): era ella, y era la última.
+         pragma Assert (Q = P and then T = S);
+         pragma Assert (Dies (Before, After, P, S));
+      end if;
+   end Lemma_Step_Notice;
+
+   procedure Lemma_No_Lost_Notice
+     (H      : Store_History;
+      W      : Place_List;
+      N      : Notice_List;
+      Object : Object_Id;
+      Badge  : U64)
+   is
+   begin
+      for K in H'First .. H'Last - 1 loop
+         pragma Loop_Invariant (Badge_Live (H (K), Object, Badge));
+         if not Badge_Live (H (K + 1), Object, Badge) then
+            Lemma_Step_Notice
+              (H (K + 1), H (K), W (K).Proc, W (K).Slot, N (K), Object, Badge);
+            pragma Assert (N (K) = U64 (Object));
+            return;
+         end if;
+      end loop;
+      --  Si ningún paso la mató, sigue viva al final: no se llega aquí.
+      pragma Assert (H'First = H'Last);
+   end Lemma_No_Lost_Notice;
+
+   --  A solo difiere de B en (P, S), y esa entrada lleva una marca menor
+   --  que NA si B cumplía Badges_Below: A también lo cumple con NA.
+   procedure Lemma_Set_Below
+     (A, B   : Cap_Store;
+      P      : Proc_Id;
+      S      : Slot_Id;
+      NA, NB : U64)
+   with
+     Ghost,
+     Global => null,
+     Pre    =>
+       Changes_Only (A, B, P, S)
+       and then NB <= NA
+       and then (if Badges_Below (B, NB) then A (P) (S).Badge < NA),
+     Post   => Fresh_Kept (A, B, NA, NB)
+   is
+   begin
+      if Badges_Below (B, NB) then
+         for Q in Proc_Id loop
+            for T in Slot_Id loop
+               pragma Loop_Invariant
+                 (for all U in Slot_Id'First .. T => A (Q) (U).Badge < NA);
+            end loop;
+            pragma Loop_Invariant
+              (for all R in Proc_Id'First .. Q =>
+                 (for all U in Slot_Id => A (R) (U).Badge < NA));
+         end loop;
+      end if;
+   end Lemma_Set_Below;
+
+   --  Si todas las marcas están por debajo de Next, B (con Next <= B) no
+   --  la lleva nadie.
+   procedure Lemma_Below_Unknown (S : Cap_Store; Next, B : U64) with
+     Ghost,
+     Global => null,
+     Pre    => Badges_Below (S, Next) and then Next <= B,
+     Post   => not Badge_Known (B, S)
+   is
+   begin
+      null;
+   end Lemma_Below_Unknown;
+
+   procedure Lemma_Never_Reused (H : Store_History; X : Next_List; K : Natural) is
+   begin
+      --  El contador nunca baja y Badges_Below se mantiene paso a paso.
+      for I in H'First .. K loop
+         if I > H'First then
+            pragma Assert (Fresh_Kept (H (I), H (I - 1), X (I), X (I - 1)));
+         end if;
+         pragma Loop_Invariant
+           (for all J in H'First .. I =>
+              Badges_Below (H (J), X (J)) and then X (J) <= X (I));
+      end loop;
+      for J in H'First .. K loop
+         Lemma_Below_Unknown (H (J), X (J), X (K));
+         pragma Loop_Invariant
+           (for all L in H'First .. J => not Badge_Known (X (K), H (L)));
+      end loop;
+   end Lemma_Never_Reused;
+
    function Grant
      (Proc, Slot, Kind, Object, Rights : U64) return U64
    is
@@ -126,12 +266,14 @@ is
    function Grant_Badged
      (Proc, Slot, Kind, Object, Rights, Badge : U64) return U64
    is
+      Old : constant Cap_Store := Store with Ghost;
    begin
       if not Valid_Proc (Proc)
         or else not Valid_Slot (Slot)
         or else not Valid_Kind (Kind)
         or else Object >= U64 (Max_Objects)
         or else not Valid_Rights (Rights)
+        or else Badge >= Minted_First
       then
          return Status_Invalid;
       end if;
@@ -147,6 +289,7 @@ is
          Recv   => (Rights and Right_Recv) /= 0,
          Grant  => (Rights and Right_Grant) /= 0,
          Badge  => Badge);
+      Lemma_Set_Below (Store, Old, Proc_Id (Proc), Slot_Id (Slot), Counter, Counter);
       return Status_Ok;
    end Grant_Badged;
 
@@ -290,6 +433,7 @@ is
 
          Store (P) (Slot_Id (Dst)) := Copy;
          Lemma_One_Copy (Store, Old, P, Slot_Id (Dst), P, Slot_Id (Src));
+         Lemma_Set_Below (Store, Old, P, Slot_Id (Dst), Counter, Counter);
       end;
       return Status_Ok;
    end Derive;
@@ -321,39 +465,202 @@ is
         (Store, Old,
          Proc_Id (To_Proc), Slot_Id (To_Slot),
          Proc_Id (From_Proc), Slot_Id (From_Slot));
+      Lemma_Set_Below (Store, Old, Proc_Id (To_Proc), Slot_Id (To_Slot), Counter, Counter);
       return Status_Ok;
    end Transfer;
 
-   function Delete (Proc, Slot : U64) return U64 is
+   --  Busca la capability que mantiene viva la marca.
+   function Live (Object : Object_Id; Badge : U64) return Boolean with
+     Global => (Input => Store),
+     Post   => Live'Result = Badge_Live (Store, Object, Badge)
+   is
+   begin
+      for P in Proc_Id loop
+         for S in Slot_Id loop
+            if Store (P) (S).Kind = Endpoint
+              and then Store (P) (S).Object = Object
+              and then Store (P) (S).Badge = Badge
+            then
+               pragma Assert (Badged_To (Store (P) (S), Object, Badge));
+               return True;
+            end if;
+            pragma Loop_Invariant
+              (for all T in Slot_Id'First .. S =>
+                 not Badged_To (Store (P) (T), Object, Badge));
+         end loop;
+         pragma Loop_Invariant
+           (for all Q in Proc_Id'First .. P =>
+              (for all T in Slot_Id => not Badged_To (Store (Q) (T), Object, Badge)));
+      end loop;
+      return False;
+   end Live;
+
+   procedure Delete_Noting (Proc, Slot : U64; Status, Gone : out U64) is
       Old : constant Cap_Store := Store with Ghost;
    begin
       Lemma_Unchanged (Old);
+      Gone := No_Object;
 
       if not Valid_Proc (Proc) or else not Valid_Slot (Slot) then
-         return Status_Invalid;
+         Status := Status_Invalid;
+         return;
       end if;
 
-      if Store (Proc_Id (Proc)) (Slot_Id (Slot)).Kind = None then
-         return Status_Denied;
+      declare
+         P : constant Proc_Id := Proc_Id (Proc);
+         S : constant Slot_Id := Slot_Id (Slot);
+         C : constant Cap := Store (P) (S);
+      begin
+         if C.Kind = None then
+            Status := Status_Denied;
+            return;
+         end if;
+
+         Store (P) (S) := Empty;
+         Lemma_Only_Removed (Store, Old);
+         Lemma_Set_Below (Store, Old, P, S, Counter, Counter);
+
+         --  Con el hueco ya vacío: si nadie más lleva la marca, era la última.
+         if C.Kind = Endpoint and then C.Badge /= 0 and then not Live (C.Object, C.Badge) then
+            Gone := U64 (C.Object);
+         end if;
+         Status := Status_Ok;
+      end;
+   end Delete_Noting;
+
+   function Badge_Live_At (Object, Badge : U64) return U64 is
+   begin
+      if Object >= U64 (Max_Objects) then
+         return 0;
       end if;
+      return (if Live (Object_Id (Object), Badge) then 1 else 0);
+   end Badge_Live_At;
 
-      Store (Proc_Id (Proc)) (Slot_Id (Slot)) := Empty;
-      Lemma_Only_Removed (Store, Old);
-      return Status_Ok;
-   end Delete;
 
-   function Clear (Proc : U64) return U64 is
+   function Give (From_Proc, From_Slot, To_Proc, To_Slot, Rights : U64) return U64 is
       Old : constant Cap_Store := Store with Ghost;
    begin
       Lemma_Unchanged (Old);
 
-      if not Valid_Proc (Proc) then
+      if not Valid_Proc (From_Proc)
+        or else not Valid_Proc (To_Proc)
+        or else not Valid_Slot (From_Slot)
+        or else not Valid_Slot (To_Slot)
+        or else not Valid_Rights (Rights)
+      then
          return Status_Invalid;
       end if;
 
-      Store (Proc_Id (Proc)) := (others => Empty);
-      Lemma_Only_Removed (Store, Old);
+      declare
+         P    : constant Proc_Id := Proc_Id (To_Proc);
+         S    : constant Slot_Id := Slot_Id (To_Slot);
+         From : constant Cap := Store (Proc_Id (From_Proc)) (Slot_Id (From_Slot));
+         Copy : constant Cap :=
+           (Kind   => From.Kind,
+            Object => From.Object,
+            Send   => (Rights and Right_Send) /= 0,
+            Recv   => (Rights and Right_Recv) /= 0,
+            Grant  => (Rights and Right_Grant) /= 0,
+            Badge  => From.Badge);
+      begin
+         if From.Kind = None
+           or else (Copy.Send and then not From.Send)
+           or else (Copy.Recv and then not From.Recv)
+           or else (Copy.Grant and then not From.Grant)
+         then
+            return Status_Denied;
+         end if;
+
+         if Store (P) (S).Kind /= None then
+            return Status_Occupied;
+         end if;
+
+         Store (P) (S) := Copy;
+         Lemma_One_Copy (Store, Old, P, S, Proc_Id (From_Proc), Slot_Id (From_Slot));
+         Lemma_Set_Below (Store, Old, P, S, Counter, Counter);
+      end;
       return Status_Ok;
-   end Clear;
+   end Give;
+
+   procedure Mint
+     (From_Proc, From_Slot, To_Proc, To_Slot, Rights : U64;
+      Status, Badge                                   : out U64)
+   is
+      Old      : constant Cap_Store := Store with Ghost;
+      Old_Next : constant U64 := Counter with Ghost;
+   begin
+      Badge := 0;
+
+      if not Valid_Proc (From_Proc)
+        or else not Valid_Proc (To_Proc)
+        or else not Valid_Slot (From_Slot)
+        or else not Valid_Slot (To_Slot)
+        or else not Valid_Rights (Rights)
+      then
+         Status := Status_Invalid;
+         return;
+      end if;
+
+      declare
+         P    : constant Proc_Id := Proc_Id (To_Proc);
+         S    : constant Slot_Id := Slot_Id (To_Slot);
+         From : constant Cap := Store (Proc_Id (From_Proc)) (Slot_Id (From_Slot));
+         Copy : constant Cap :=
+           (Kind   => Endpoint,
+            Object => From.Object,
+            Send   => (Rights and Right_Send) /= 0,
+            Recv   => (Rights and Right_Recv) /= 0,
+            Grant  => (Rights and Right_Grant) /= 0,
+            Badge  => Counter);
+      begin
+         if From.Kind /= Endpoint
+           or else not From.Grant
+           or else (Copy.Send and then not From.Send)
+           or else (Copy.Recv and then not From.Recv)
+           or else (Copy.Grant and then not From.Grant)
+         then
+            Status := Status_Denied;
+            return;
+         end if;
+
+         if Store (P) (S).Kind /= None then
+            Status := Status_Occupied;
+            return;
+         end if;
+
+         if Counter = U64'Last then
+            Status := Status_Exhausted;
+            return;
+         end if;
+
+         Store (P) (S) := Copy;
+         Badge := Counter;
+         Counter := Counter + 1;
+         Lemma_Set_Below (Store, Old, P, S, Counter, Old_Next);
+         Status := Status_Ok;
+      end;
+   end Mint;
+
+   function Badges_Ok return U64 is
+   begin
+      if Counter < Minted_First then
+         return 0;
+      end if;
+      for P in Proc_Id loop
+         for S in Slot_Id loop
+            if Store (P) (S).Badge >= Counter then
+               return 0;
+            end if;
+            pragma Loop_Invariant
+              (for all T in Slot_Id'First .. S => Store (P) (T).Badge < Counter);
+         end loop;
+         pragma Loop_Invariant
+           (for all Q in Proc_Id'First .. P =>
+              (for all T in Slot_Id => Store (Q) (T).Badge < Counter));
+      end loop;
+      return 1;
+   end Badges_Ok;
+
+   function Next_Badge return U64 is (Counter);
 
 end Cap_Core;

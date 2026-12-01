@@ -77,6 +77,12 @@
    FB_FS_ERR_STALE hasta que lo cierre. FB_FS_ROOT es un manejador de la
    raíz que vale para todos y no se abre ni se cierra. Sin marca, todo
    contesta FB_FS_ERR_DENIED. Caben FB_FS_CLIENTS clientes a la vez.
+   Clientes que se van (Hito 40). Cuando desaparece la última capability
+   con la marca de un cliente (la borra o su proceso muere), el kernel
+   avisa al servidor con una señal (FB_SIGNAL_GONE). El servidor pregunta
+   entonces por cada cliente con fila si su marca sigue viva
+   (FB_SYS_BADGE_LIVE) y cierra todo lo de los que ya no están, como un
+   DETACH.
    Un cliente le llama con a1 = operación:
      FORMAT: deja el sistema de archivos vacío. Ningún manejador de antes
        vale después (contestan FB_FS_ERR_STALE).
@@ -270,6 +276,45 @@
    Devuelve la dirección física de esa página, para programar DMA, solo si
    quien llama está unido a la región y tiene los registros del disco. */
 #define FB_SYS_DMA_ADDRESS 21
+/* a0 = capability de endpoint con Recv, a1 = una marca. Devuelve 1 si
+   alguna capability de ese endpoint lleva todavía esa marca, 0 si no
+   (Hito 40): tras un aviso FB_SIGNAL_GONE, el servidor sabe qué clientes
+   se fueron. */
+#define FB_SYS_BADGE_LIVE 22
+/* Procesos que crean procesos (Hito 41). a0 = capability Program con Send,
+   a1 = dirección de la petición, a2 = argumento del hijo (le llega en a0).
+   La petición son palabras de 64 bits: el hueco donde el padre recibe la
+   capability Process del hijo (debe estar libre), el hueco de un endpoint
+   con Recv al que avisar cuando el hijo muera (FB_CAP_SLOT_NONE: a
+   ninguno), cuántas capabilities recibe el hijo (hasta FB_CAP_SLOTS) y,
+   por cada una, cuatro palabras: hueco del padre, hueco del hijo, derechos
+   y FB_SPAWN_MINT o 0. Sin FB_SPAWN_MINT es una copia con esos derechos
+   (los del padre o menos) y la misma marca; con él, el hueco del padre
+   debe ser un endpoint con Grant y la copia lleva una marca nueva, que
+   ninguna capability llevó nunca. Devuelve 0, FB_ERR_CAP (falta
+   autoridad), FB_ERR_INVALID, FB_ERR_FAULT o FB_ERR_BUSY (no quedan
+   procesos, registros o memoria). O todo o nada: si falla, no queda nada
+   del hijo. */
+#define FB_SYS_SPAWN 23
+/* a0 = capability Process con Recv. Si el proceso ya terminó devuelve 0 y
+   en a1 cómo (FB_PROC_*), en a2 su código de salida o scause y en a3 stval;
+   si sigue vivo, FB_ERR_BUSY. */
+#define FB_SYS_PROC_STATUS 24
+/* a0 = capability Process con Send: el proceso muere en cuanto el kernel
+   lo alcance, aunque esté esperando. Devuelve 0 (también si ya murió). */
+#define FB_SYS_PROC_KILL 25
+#define FB_SPAWN_MINT 1
+#define FB_SPAWN_HEADER_WORDS 3
+#define FB_SPAWN_ENTRY_WORDS 4
+#define FB_PROC_EXITED 1
+#define FB_PROC_FAULTED 2
+#define FB_PROC_KILLED 3
+/* Registros de procesos creados por otros (el objeto de una capability
+   Process). Uno muerto queda como zombi, con su resultado, mientras alguna
+   capability lo nombre; su memoria ya está libre. */
+#define FB_PROC_RECORDS 4
+/* Programas que el kernel deja lanzar (el objeto de una capability Program). */
+#define FB_PROGRAMS 4
 #define FB_SYS_WRITE_MAX 256
 #define FB_ERR_NOSYS 0xffffffffffffffff
 #define FB_ERR_FAULT 0xfffffffffffffffe
@@ -287,6 +332,9 @@
 /* Región compartida: el objeto es el número de región - 1. Recv deja mapearla
    para leer y Send, además, para escribir. */
 #define FB_CAP_REGION 5
+/* Hito 41: autoridad para lanzar un programa, y un proceso hijo. */
+#define FB_CAP_PROGRAM 6
+#define FB_CAP_PROCESS 7
 #define FB_DEVICE_UART 0
 #define FB_DEVICE_DISK 1
 #define FB_DEVICE_COUNT 2
@@ -294,11 +342,17 @@
 #define FB_RIGHT_RECV 2
 #define FB_RIGHT_GRANT 4
 #define FB_CAP_SLOT_NONE 0xffffffffffffffff
+/* Huecos de capability de cada proceso. */
+#define FB_CAP_SLOTS 16
 #define FB_CAP_NO_OBJECT 0xffffffffffffffff
 #define FB_CAP_OK 0UL
 #define FB_CAP_INVALID 1UL
 #define FB_CAP_DENIED 2UL
 #define FB_CAP_OCCUPIED 3UL
+#define FB_CAP_EXHAUSTED 4UL
+/* Las marcas nuevas (Hito 41) van desde aquí; las que concede el kernel,
+   por debajo. */
+#define FB_BADGE_MINTED_FIRST 0x8000000000000000UL
 
 /* IPC. Deben coincidir con spark/src/ipc_core.ads. */
 #define FB_IPC_ENDPOINTS 4
@@ -317,6 +371,14 @@
 #define FB_MSG_CAP 1
 #define FB_MSG_SIGNAL 2
 #define FB_MSG_CALL 3
+/* En una señal (FB_MSG_SIGNAL), a1 dice qué la produjo; varias se juntan
+   en una. FB_SIGNAL_IRQ: una interrupción del dispositivo unido al
+   endpoint. FB_SIGNAL_GONE (Hito 40): murió la última capability de este
+   endpoint con alguna marca, así que algún cliente se fue para siempre. */
+#define FB_SIGNAL_IRQ 1
+#define FB_SIGNAL_GONE 2
+/* Hito 41: murió un proceso hijo; FB_SYS_PROC_STATUS dice cuál y cómo. */
+#define FB_SIGNAL_CHILD 4
 
 /* Protocolo del driver de UART. El mensaje lleva en a1 la operación y, desde el bit 8, la longitud. */
 #define FB_UART_MODE_TEST 1
@@ -440,8 +502,19 @@ uint64_t fb_cap_check(uint64_t proc, uint64_t slot, uint64_t kind, uint64_t righ
 uint64_t fb_cap_held(uint64_t proc, uint64_t slot);
 uint64_t fb_cap_derive(uint64_t proc, uint64_t src, uint64_t dst, uint64_t rights);
 uint64_t fb_cap_transfer(uint64_t from_proc, uint64_t from_slot, uint64_t to_proc, uint64_t to_slot);
-uint64_t fb_cap_delete(uint64_t proc, uint64_t slot);
-uint64_t fb_cap_clear(uint64_t proc);
+/* Hito 41: copia a otro proceso con derechos (los mismos o menos), y copia
+   de un endpoint con una marca nueva (el origen debe tener Grant). */
+uint64_t fb_cap_give(uint64_t from_proc, uint64_t from_slot, uint64_t to_proc, uint64_t to_slot, uint64_t rights);
+void fb_cap_mint(uint64_t from_proc, uint64_t from_slot, uint64_t to_proc, uint64_t to_slot, uint64_t rights,
+                 uint64_t *status, uint64_t *badge);
+uint64_t fb_cap_badges_ok(void); /* 1 si toda marca está bajo el contador. */
+uint64_t fb_cap_next_badge(void); /* La marca que dará el próximo mint. */
+/* Vacía un hueco: la única forma de quitar una capability. En *gone deja el
+   endpoint al que hay que avisar si murió la última capability con esa
+   marca hacia él, o FB_CAP_NO_OBJECT. */
+void fb_cap_delete_noting(uint64_t proc, uint64_t slot, uint64_t *status, uint64_t *gone);
+/* 1 si alguna capability del endpoint lleva esa marca. */
+uint64_t fb_cap_badge_live(uint64_t object, uint64_t badge);
 uint64_t fb_cap_holds_receive(uint64_t proc, uint64_t object);
 uint64_t fb_cap_other_receiver(uint64_t proc, uint64_t object);
 /* 1 si alguna capability de ese tipo nombra ese objeto. */

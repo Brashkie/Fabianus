@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Cliente de prueba del servidor de archivos (Hito 35; directorios, Hito 37;
-//! generaciones, Hito 38; manejadores por cliente, Hito 39).
+//! generaciones, Hito 38; manejadores por cliente, Hito 39; clientes que se
+//! van, Hito 40).
 //!
 //! Hueco 0: endpoint del servidor, con Send y la marca del cliente A. Hueco
 //! 1: la región de datos que comparte con el servidor y el driver (4
@@ -23,6 +24,20 @@
 //! Argumento 4: con un cuarto servidor, comprueba la ampliación; después
 //! formatea y comprueba que el manejador abierto de "hello" contesta que
 //! caducó. Para el servidor y el driver.
+//! Argumento 5: prepara la prueba de clientes que mueren (Hito 40): formatea
+//! y crea el archivo "hold". Sale sin parar el servidor ni despedirse: al
+//! morir el proceso mueren sus marcas, y el servidor debe soltar su fila.
+//! Argumento 6: tres guardianes han muerto (salir, matado, fallo) y uno
+//! sigue vivo con su fila: caben A, B y C, pero no D. Sale sin parar nada.
+//! Argumento 7: el guardián vivo también murió: caben A, B, C y D. Para el
+//! servidor y el driver.
+//! Argumento 8: para el servidor y el driver (al final de una medida).
+//! Argumento 0x20 | modo << 8 | cuántos << 16: guardián. Con el hueco 0 (su
+//! propia marca) y la región en el 1, abre "hold" tantas veces y luego: modo
+//! 0, sale con 0; modo 1, borra el hueco 2 (así el kernel sabe que ya los
+//! abrió) y duerme para siempre, hasta que lo maten; modo 2, falla
+//! escribiendo en la dirección 0; modo 3, sale con el reloj (rdtime) justo
+//! antes de salir (medida, benchmark.zig).
 //! Argumento 0x10 | operación << 8 | vueltas << 16: medida (benchmark.zig).
 //! Formatea, prepara el archivo "bench" con un bloque y repite la operación;
 //! sale con lo que tardó (ver `bench`) y para el servidor y el driver.
@@ -419,6 +434,7 @@ fn first_pass() {
     directories(file, before);
     generations(file, before);
     clients(file, before);
+    departures(file);
     // Lo último: un archivo vacío. Solo llega al disco si crear escribe la tabla.
     create_closed(66, b"empty", FB_FS_OK);
 }
@@ -837,6 +853,84 @@ fn clients(hello_file: u64, free: u64) {
     }
 }
 
+/// Una llamada al sistema que debe salir bien (devuelve 0).
+fn sys_ok(step: u64, number: u64, first: u64, second: u64, third: u64) {
+    let result = syscall3(number, first, second, third);
+    if result != 0 {
+        fail(step, result);
+    }
+}
+
+/// Clientes que se van (Hito 40): borrar la última capability con la marca
+/// de un cliente es como su DETACH, porque el kernel avisa al servidor;
+/// mientras quede una copia, no pasa nada. Lo deja como estaba: abierto
+/// solo `hello_file` en A, y sin las capabilities de B ni de D.
+fn departures(hello_file: u64) {
+    let hello_number = number(220, hello_file);
+    // A, B, C y D tienen fila; E no cabe.
+    let _ = expect(221, lookup_as(CAP_B, hello()), FB_FS_OK);
+    let c_hello = expect(221, lookup_as(CAP_C, hello()), FB_FS_OK)[1];
+    let d_hello = expect(221, lookup_as(CAP_D, hello()), FB_FS_OK)[1];
+    expect(222, lookup_as(CAP_E, hello()), FB_FS_ERR_HANDLES);
+    // D se copia su capability y borra la original: la marca sigue viva en
+    // la copia, así que su fila sigue y su manejador vale.
+    const CAP_D_COPY: u64 = 7;
+    sys_ok(223, FB_SYS_CAP_DERIVE, CAP_D, CAP_D_COPY, FB_RIGHT_SEND);
+    sys_ok(224, FB_SYS_CAP_DELETE, CAP_D, 0, 0);
+    if expect(225, fs_as(CAP_D_COPY, [FB_FS_OP_STAT, d_hello, 0, 0]), FB_FS_OK)[1] != hello_number {
+        fail(225, 0);
+    }
+    expect(226, lookup_as(CAP_E, hello()), FB_FS_ERR_HANDLES);
+    // Borra la copia: era la última. El servidor suelta su fila y E cabe.
+    sys_ok(227, FB_SYS_CAP_DELETE, CAP_D_COPY, 0, 0);
+    let e_hello = expect(228, lookup_as(CAP_E, hello()), FB_FS_OK)[1];
+    // B se va igual. A los demás no les cambia nada.
+    sys_ok(229, FB_SYS_CAP_DELETE, CAP_B, 0, 0);
+    if expect(230, fs_as(CAP_C, [FB_FS_OP_STAT, c_hello, 0, 0]), FB_FS_OK)[1] != hello_number
+        || expect(230, fs_as(CAP_E, [FB_FS_OP_STAT, e_hello, 0, 0]), FB_FS_OK)[1] != hello_number
+        || number(230, hello_file) != hello_number
+    {
+        fail(230, 0);
+    }
+    // Un hueco borrado ya no sirve para hablar con el servidor.
+    if call(CAP_B, [FB_FS_OP_STAT, 0, 0, 0]).status != FB_ERR_CAP {
+        fail(231, 0);
+    }
+    for cap in [CAP_C, CAP_E] {
+        expect(232, fs_as(cap, [FB_FS_OP_DETACH, 0, 0, 0]), FB_FS_OK);
+    }
+    // Preguntar si una marca sigue viva es cosa del servidor: exige Recv.
+    if syscall3(FB_SYS_BADGE_LIVE, CAP_FS, 0x39_a000, 0) != FB_ERR_CAP {
+        fail(233, 0);
+    }
+}
+
+const HOLD_PATH: &[u8] = b"hold";
+
+/// Guardián (Hito 40): abre "hold" `count` veces como su marca y muere de la
+/// forma pedida, con todo abierto.
+fn holder(how: u64, count: u64) -> ! {
+    for _ in 0..count {
+        expect(1, lookup(HOLD_PATH), FB_FS_OK);
+    }
+    match how {
+        0 => exit(0),
+        1 => {
+            sys_ok(2, FB_SYS_CAP_DELETE, 2, 0, 0);
+            loop {
+                // u64::MAX es «nunca» para el kernel: el instante más lejano válido.
+                syscall3(FB_SYS_SLEEP_UNTIL, u64::MAX - 1, 0, 0);
+            }
+        }
+        2 => {
+            unsafe { write_volatile(0 as *mut u64, 0x40) };
+            fail(3, 0)
+        }
+        3 => exit(rdtime()),
+        _ => fail(4, how),
+    }
+}
+
 /// Lo que hay al montar de nuevo: "hello" con sus datos y nada más gastado.
 fn check_mounted(step: u64) {
     check_hello(step);
@@ -942,6 +1036,42 @@ pub extern "C" fn _start(argument: u64) -> ! {
         let result = bench((argument >> 8) & 0xff, argument >> 16);
         expect(0xfc, fs([FB_FS_OP_STOP, 1, 0, 0]), FB_FS_OK);
         exit(result);
+    }
+    if argument & 0xff == 0x20 {
+        holder((argument >> 8) & 0xff, argument >> 16);
+    }
+    match argument {
+        5 => {
+            expect(1, fs([FB_FS_OP_FORMAT, 0, 0, 0]), FB_FS_OK);
+            create_closed(2, HOLD_PATH, FB_FS_OK);
+            // Sin STOP ni DETACH: al salir mueren sus marcas.
+            exit(0);
+        }
+        6 => {
+            // Un guardián vivo ocupa una fila; los tres muertos, ninguna.
+            for cap in [CAP_FS, CAP_B, CAP_C] {
+                expect(1, lookup_as(cap, HOLD_PATH), FB_FS_OK);
+            }
+            expect(2, lookup_as(CAP_D, HOLD_PATH), FB_FS_ERR_HANDLES);
+            exit(0);
+        }
+        7 => {
+            // Ni el guardián matado ni el cliente 6, que salió sin despedirse.
+            for cap in [CAP_FS, CAP_B, CAP_C, CAP_D] {
+                let found = expect(1, lookup_as(cap, HOLD_PATH), FB_FS_OK);
+                if found[1] != 0 {
+                    fail(2, found[1]);
+                }
+            }
+            expect(3, fs_as(CAP_E, [FB_FS_OP_LOOKUP, PATH_PAGE, put_path(HOLD_PATH), 0]), FB_FS_ERR_HANDLES);
+            expect(0xfc, fs([FB_FS_OP_STOP, 1, 0, 0]), FB_FS_OK);
+            exit(0);
+        }
+        8 => {
+            expect(0xfc, fs([FB_FS_OP_STOP, 1, 0, 0]), FB_FS_OK);
+            exit(0);
+        }
+        _ => {}
     }
     match argument {
         1 => first_pass(),

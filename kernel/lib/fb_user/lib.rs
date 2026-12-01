@@ -108,3 +108,53 @@ pub fn reply(words: [u64; 4]) -> u64 {
     }
     status
 }
+
+/// Envía un mensaje por el endpoint `cap`, sin capabilities, y espera a que
+/// lo reciban.
+pub fn send(cap: u64, words: [u64; 4]) -> u64 {
+    let status: u64;
+    unsafe {
+        asm!(
+            "ecall",
+            in("a7") FB_SYS_SEND,
+            inlateout("a0") cap => status,
+            inlateout("a1") words[0] => _,
+            inlateout("a2") words[1] => _,
+            inlateout("a3") words[2] => _,
+            inlateout("a4") words[3] => _,
+            inlateout("a5") FB_CAP_SLOT_NONE => _,
+            lateout("a6") _,
+            options(nostack),
+        );
+    }
+    status
+}
+
+/// Crea un proceso con el programa de la capability `program` (Hito 41).
+/// `request` es la petición de FB_SYS_SPAWN.
+pub fn spawn(program: u64, request: &[u64], argument: u64) -> u64 {
+    syscall3(FB_SYS_SPAWN, program, request.as_ptr() as u64, argument)
+}
+
+/// Cómo terminó el proceso de la capability `cap`: (estado, FB_PROC_*,
+/// código de salida o scause). El estado es FB_ERR_BUSY si sigue vivo.
+pub fn proc_status(cap: u64) -> (u64, u64, u64) {
+    let (status, kind, value): (u64, u64, u64);
+    unsafe {
+        asm!(
+            "ecall",
+            in("a7") FB_SYS_PROC_STATUS,
+            inlateout("a0") cap => status,
+            lateout("a1") kind,
+            lateout("a2") value,
+            lateout("a3") _,
+            options(nostack),
+        );
+    }
+    (status, kind, value)
+}
+
+/// Mata al proceso de la capability `cap`.
+pub fn proc_kill(cap: u64) -> u64 {
+    syscall3(FB_SYS_PROC_KILL, cap, 0, 0)
+}

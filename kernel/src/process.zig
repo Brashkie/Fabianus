@@ -1,5 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Procesos de usuario: un espacio de direcciones propio y un hilo que lo ejecuta.
+//!
+//! Hito 41: un proceso puede crear otros (spawnChild), con una capability
+//! Program. El hijo recibe copias de capabilities del padre, y en un
+//! endpoint con Grant, una marca nueva (Cap_Core.Mint). El padre recibe una
+//! capability Process que nombra un registro: con ella sabe cómo terminó el
+//! hijo o lo mata. Un hijo muerto queda como zombi (su resultado, ya sin
+//! memoria) mientras alguna capability Process lo nombre, como en Linux
+//! hasta waitpid.
 
 const abi = @import("abi.zig").c;
 const device = @import("device.zig");
@@ -12,6 +20,7 @@ const thread = @import("thread.zig");
 const hart = @import("hart.zig");
 const ipi = @import("ipi.zig");
 const kernel_lock = @import("kernel_lock.zig");
+const std = @import("std");
 
 const page_size: u64 = abi.FB_PAGE_SIZE;
 const user_base: u64 = abi.FB_USER_BASE;
@@ -119,6 +128,8 @@ pub const Program = enum(usize) {
     fs_server,
     fs_check,
     fs_crash,
+    exit_arg,
+    spawn_check,
 };
 
 /// Capability que el kernel concede a un proceso al crearlo, con su marca
@@ -184,9 +195,32 @@ fn loadImage(space: u64, image: []const u8) bool {
     return true;
 }
 
+/// Vacía un hueco (Cap_Core.Delete_Noting). Si con él murió la última
+/// capability con una marca hacia un endpoint, avisa a su servidor: ese
+/// cliente no volverá (Hito 40). Devuelve un FB_CAP_*.
+pub fn deleteCap(space: u64, slot: u64) u64 {
+    var status: u64 = abi.FB_CAP_INVALID;
+    var gone: u64 = abi.FB_CAP_NO_OBJECT;
+    abi.fb_cap_delete_noting(space, slot, &status, &gone);
+    if (gone != abi.FB_CAP_NO_OBJECT) ipc.notifyGone(gone);
+    // Quizá era la última capability de un zombi (Hito 41).
+    if (status == abi.FB_CAP_OK) releaseZombies();
+    return status;
+}
+
+/// Vacía la tabla de un proceso hueco a hueco, avisando como deleteCap: no
+/// hay otra forma de quitar capabilities.
+fn clearCaps(space: u64) void {
+    var slot: u64 = 0;
+    while (slot < abi.FB_CAP_SLOTS) : (slot += 1) {
+        const status = deleteCap(space, slot);
+        if (status != abi.FB_CAP_OK and status != abi.FB_CAP_DENIED) @panic("no se pudieron borrar las capabilities");
+    }
+}
+
 fn destroySpace(space: u64) void {
     device.release(space);
-    if (abi.fb_cap_clear(space) != abi.FB_CAP_OK) @panic("no se pudieron borrar las capabilities");
+    clearCaps(space);
     if (abi.fb_uspace_destroy(space) != abi.FB_USPACE_OK) @panic("no se pudo destruir el espacio");
     // Quizá era el último que alcanzaba alguna región compartida.
     @import("region.zig").reclaim();
@@ -211,6 +245,17 @@ pub fn spawnWithOn(target: u64, program: Program, argument: u64, grants: []const
     const saved = riscv.disableInterruptsSaving();
     defer riscv.restoreInterrupts(saved);
 
+    const space = createSpace(program) orelse return null;
+    for (grants) |grant| {
+        if (abi.fb_cap_grant_badged(space, grant.slot, grant.kind, grant.object, grant.rights, grant.badge) != abi.FB_CAP_OK) {
+            @panic("concesion de capability invalida");
+        }
+    }
+    return startIn(target, space, argument);
+}
+
+/// Un espacio nuevo con la imagen del programa, aún sin capabilities.
+fn createSpace(program: Program) ?u64 {
     const space = abi.fb_uspace_create();
     if (space == 0) return null;
 
@@ -220,13 +265,11 @@ pub fn spawnWithOn(target: u64, program: Program, argument: u64, grants: []const
         destroySpace(space);
         return null;
     }
+    return space;
+}
 
-    for (grants) |grant| {
-        if (abi.fb_cap_grant_badged(space, grant.slot, grant.kind, grant.object, grant.rights, grant.badge) != abi.FB_CAP_OK) {
-            @panic("concesion de capability invalida");
-        }
-    }
-
+/// El hilo que ejecuta el espacio. Si no hay hilo, el espacio se destruye.
+fn startIn(target: u64, space: u64, argument: u64) ?u64 {
     const satp = paging.satpFor(abi.fb_uspace_root(space));
     const id = thread.spawnOn(target, userMain, argument, .off, satp) orelse {
         destroySpace(space);
@@ -236,6 +279,7 @@ pub fn spawnWithOn(target: u64, program: Program, argument: u64, grants: []const
     spaces[id] = space;
     results[id] = .{};
     kill_flags[id] = false;
+    record_of[id] = no_record;
     return id;
 }
 
@@ -303,6 +347,195 @@ pub fn terminateCurrent(result: Result) noreturn {
     ipc.onDeath(id, spaces[id]);
     destroySpace(spaces[id]);
     spaces[id] = 0;
+    // Ya sin capabilities: un zombi no nombra a nadie.
+    finishRecord(id, result);
     abi.fb_thread_exit();
     @panic("un proceso terminado volvio a ejecutarse");
+}
+
+// ---------------------------------------------------------------------------
+// Procesos que crean procesos (Hito 41).
+
+/// Lo que deja lanzar una capability Program: su objeto indexa esta tabla,
+/// que fija el kernel.
+var launchable = [_]?Program{null} ** abi.FB_PROGRAMS;
+
+pub fn setLaunchable(object: u64, program: ?Program) void {
+    launchable[object] = program;
+}
+
+const RecordState = enum { free, alive, zombie };
+
+/// Un proceso creado por otro: el objeto de sus capabilities Process.
+const Record = struct {
+    state: RecordState = .free,
+    thread: u64 = 0,
+    /// Endpoint al que avisar cuando muera, o no_endpoint.
+    notify: u64 = no_endpoint,
+    result: Result = .{},
+};
+
+const no_endpoint: u64 = abi.FB_CAP_NO_OBJECT;
+const no_record: u64 = std.math.maxInt(u64);
+
+var records = [_]Record{.{}} ** abi.FB_PROC_RECORDS;
+/// El registro de cada hilo, o no_record si lo creó el kernel.
+var record_of = [_]u64{no_record} ** thread.max_threads;
+
+/// Una capability que recibe el hijo (ver FB_SYS_SPAWN).
+pub const SpawnEntry = extern struct { from: u64, to: u64, rights: u64, flags: u64 };
+
+/// El endpoint del hueco tiene Grant y los derechos pedidos: se puede dar
+/// con una marca nueva.
+fn canMint(parent: u64, entry: SpawnEntry) bool {
+    if (abi.fb_cap_check(parent, entry.from, abi.FB_CAP_ENDPOINT, abi.FB_RIGHT_GRANT) == abi.FB_CAP_NO_OBJECT) return false;
+    for ([_]u64{ abi.FB_RIGHT_SEND, abi.FB_RIGHT_RECV, abi.FB_RIGHT_GRANT }) |right| {
+        if (entry.rights & right != 0 and
+            abi.fb_cap_check(parent, entry.from, abi.FB_CAP_ENDPOINT, right) == abi.FB_CAP_NO_OBJECT) return false;
+    }
+    return true;
+}
+
+fn freeRecord() ?u64 {
+    for (records, 0..) |record, index| {
+        if (record.state == .free) return index;
+    }
+    return null;
+}
+
+/// FB_SYS_SPAWN, con la petición ya copiada. O todo o nada: antes de crear
+/// nada se comprueba todo lo que puede fallar, salvo la falta de memoria o
+/// de hilos, y entonces se deshace.
+pub fn spawnChild(
+    parent: u64,
+    program_cap: u64,
+    proc_slot: u64,
+    notify_slot: u64,
+    entries: []const SpawnEntry,
+    argument: u64,
+) u64 {
+    const object = abi.fb_cap_check(parent, program_cap, abi.FB_CAP_PROGRAM, abi.FB_RIGHT_SEND);
+    if (object == abi.FB_CAP_NO_OBJECT) return abi.FB_ERR_CAP;
+    const program = launchable[object] orelse return abi.FB_ERR_INVALID;
+    if (proc_slot >= abi.FB_CAP_SLOTS or abi.fb_cap_held(parent, proc_slot) != 0) return abi.FB_ERR_INVALID;
+
+    var notify = no_endpoint;
+    if (notify_slot != abi.FB_CAP_SLOT_NONE) {
+        notify = abi.fb_cap_check(parent, notify_slot, abi.FB_CAP_ENDPOINT, abi.FB_RIGHT_RECV);
+        if (notify == abi.FB_CAP_NO_OBJECT) return abi.FB_ERR_CAP;
+    }
+
+    var used: u64 = 0;
+    for (entries) |entry| {
+        if (entry.to >= abi.FB_CAP_SLOTS or entry.rights > 7 or entry.flags > abi.FB_SPAWN_MINT) return abi.FB_ERR_INVALID;
+        const bit = @as(u64, 1) << @intCast(entry.to);
+        if (used & bit != 0) return abi.FB_ERR_INVALID;
+        used |= bit;
+        if (entry.flags == abi.FB_SPAWN_MINT and !canMint(parent, entry)) return abi.FB_ERR_CAP;
+    }
+
+    const record = freeRecord() orelse return abi.FB_ERR_BUSY;
+    const space = createSpace(program) orelse return abi.FB_ERR_BUSY;
+
+    // Primero las copias: deshacerlas no avisa a nadie, porque el padre
+    // conserva cada marca.
+    for (entries) |entry| {
+        if (entry.flags != 0) continue;
+        if (abi.fb_cap_give(parent, entry.from, space, entry.to, entry.rights) != abi.FB_CAP_OK) {
+            destroySpace(space);
+            return abi.FB_ERR_CAP;
+        }
+    }
+    // Después las marcas nuevas, ya comprobadas: solo puede faltar contador.
+    for (entries) |entry| {
+        if (entry.flags == 0) continue;
+        var status: u64 = abi.FB_CAP_INVALID;
+        var badge: u64 = 0;
+        abi.fb_cap_mint(parent, entry.from, space, entry.to, entry.rights, &status, &badge);
+        if (status != abi.FB_CAP_OK) {
+            destroySpace(space);
+            return if (status == abi.FB_CAP_EXHAUSTED) abi.FB_ERR_BUSY else abi.FB_ERR_CAP;
+        }
+    }
+
+    const rights = abi.FB_RIGHT_SEND | abi.FB_RIGHT_RECV | abi.FB_RIGHT_GRANT;
+    if (abi.fb_cap_grant(parent, proc_slot, abi.FB_CAP_PROCESS, record, rights) != abi.FB_CAP_OK) {
+        @panic("no se pudo dar la capability del hijo");
+    }
+    // En el hart del padre. Si no hay hilo, el espacio ya se destruyó (y
+    // sus marcas nuevas murieron sin haberse usado).
+    const id = startIn(thread.homeOf(thread.currentId()), space, argument) orelse {
+        _ = deleteCap(parent, proc_slot);
+        return abi.FB_ERR_BUSY;
+    };
+    records[record] = .{ .state = .alive, .thread = id, .notify = notify };
+    record_of[id] = record;
+    return 0;
+}
+
+/// El proceso del hilo murió: si lo creó otro, queda como zombi mientras
+/// alguna capability Process lo nombre, y avisa a quien lo pidió.
+fn finishRecord(id: u64, result: Result) void {
+    kernel_lock.enter();
+    defer kernel_lock.leave();
+    const record = record_of[id];
+    if (record == no_record) return;
+    record_of[id] = no_record;
+    if (abi.fb_cap_refers(abi.FB_CAP_PROCESS, record) == 0) {
+        records[record] = .{};
+        return;
+    }
+    records[record].state = .zombie;
+    records[record].result = result;
+    if (records[record].notify != no_endpoint) ipc.notifyChild(records[record].notify);
+}
+
+/// Un zombi que ya nadie nombra deja libre su registro.
+fn releaseZombies() void {
+    for (&records, 0..) |*record, index| {
+        if (record.state == .zombie and abi.fb_cap_refers(abi.FB_CAP_PROCESS, index) == 0) record.* = .{};
+    }
+}
+
+/// FB_SYS_PROC_STATUS.
+pub fn childStatus(frame: *abi.fb_trap_frame) u64 {
+    const record = abi.fb_cap_check(currentSpace(), frame.regs[10], abi.FB_CAP_PROCESS, abi.FB_RIGHT_RECV);
+    if (record == abi.FB_CAP_NO_OBJECT) return abi.FB_ERR_CAP;
+    const entry = records[record];
+    switch (entry.state) {
+        .alive => return abi.FB_ERR_BUSY,
+        .free => @panic("una capability Process nombra un registro libre"),
+        .zombie => {},
+    }
+    frame.regs[11] = switch (entry.result.kind) {
+        .exited => abi.FB_PROC_EXITED,
+        .faulted => abi.FB_PROC_FAULTED,
+        .killed => abi.FB_PROC_KILLED,
+        .running => @panic("un zombi sin resultado"),
+    };
+    frame.regs[12] = entry.result.value;
+    frame.regs[13] = entry.result.address;
+    return 0;
+}
+
+/// FB_SYS_PROC_KILL.
+pub fn killChild(cap: u64) u64 {
+    const record = abi.fb_cap_check(currentSpace(), cap, abi.FB_CAP_PROCESS, abi.FB_RIGHT_SEND);
+    if (record == abi.FB_CAP_NO_OBJECT) return abi.FB_ERR_CAP;
+    if (records[record].state == .alive) requestKill(records[record].thread);
+    return 0;
+}
+
+/// Registros ocupados (vivos o zombis), para las pruebas.
+pub fn recordsInUse() u64 {
+    var count: u64 = 0;
+    for (records) |record| {
+        if (record.state != .free) count += 1;
+    }
+    return count;
+}
+
+/// El hilo del registro si su proceso vive, para las pruebas.
+pub fn recordThread(record: u64) ?u64 {
+    return if (records[record].state == .alive) records[record].thread else null;
 }

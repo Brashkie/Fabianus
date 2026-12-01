@@ -47,6 +47,13 @@
 //! paquete demostrado (spark/src/fs_handles.ads), que da la entrada y la
 //! generación de lo abierto. Así un cliente no puede fabricar un manejador
 //! ni usar el de otro.
+//!
+//! Clientes que se van (Hito 40). Cuando muere la última capability con la
+//! marca de un cliente (la borró, o murió su proceso), el kernel señala el
+//! endpoint de peticiones con FB_SIGNAL_GONE (Cap_Core.Delete_Noting: ningún
+//! aviso se pierde). Al recibirlo, el servidor pregunta por cada fila si su
+//! marca sigue viva y suelta las de los que ya no están, como un DETACH: un
+//! cliente que muere no se queda con su fila para siempre.
 
 #![no_std]
 #![no_main]
@@ -527,6 +534,17 @@ impl Server {
         [FB_FS_OK, 0, 0, 0]
     }
 
+    /// Aviso del kernel: murió la última capability de algún cliente. Los
+    /// que ya no tienen ninguna no volverán: se suelta todo lo suyo.
+    fn sweep(&mut self) {
+        for row in 0..self.handles.len() {
+            let badge = self.handles[row].badge;
+            if badge != 0 && syscall3(FB_SYS_BADGE_LIVE, CAP_REQUESTS, badge, 0) == 0 {
+                unsafe { fb_fs_detach(&mut self.handles, badge) };
+            }
+        }
+    }
+
     fn free(&self) -> [u64; 4] {
         [FB_FS_OK, unsafe { fb_fs_free_blocks(&self.owner) }, 0, 0]
     }
@@ -604,6 +622,12 @@ fn run(client_pages: u64) -> ! {
 
     loop {
         let message = recv(CAP_REQUESTS);
+        if message.status == 0 && message.kind == FB_MSG_SIGNAL {
+            if message.words[0] & FB_SIGNAL_GONE != 0 {
+                server.sweep();
+            }
+            continue;
+        }
         if message.status != 0 || message.kind != FB_MSG_CALL {
             continue;
         }

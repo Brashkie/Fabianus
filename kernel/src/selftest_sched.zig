@@ -463,7 +463,7 @@ fn testChainMiddleDies() void {
     {
         const saved = riscv.disableInterruptsSaving();
         defer riscv.restoreInterrupts(saved);
-        _ = ipc.signal(2);
+        _ = ipc.signal(2, abi.FB_SIGNAL_IRQ);
     }
     expectExit(server, .defer_wait, 1);
     passed("si muere un eslabon de en medio, la cadena devuelve los contextos");

@@ -16,14 +16,47 @@
 --  endpoint ve la marca de la capability con que le enviaron: sabe qué
 --  cliente es, sin poder ser engañado.
 --
+--  Avisos (Hito 40). Un servidor guarda estado por marca (los manejadores de
+--  cada cliente). Cuando desaparece la última capability con una marca hacia
+--  su endpoint, el kernel debe avisarle: ese cliente ya no volverá. Las
+--  capabilities solo desaparecen por Delete_Noting (no hay otra operación
+--  que las quite: tampoco al morir un proceso, que vacía sus huecos uno a
+--  uno con ella), y Delete_Noting dice qué endpoint perdió su última
+--  capability con esa marca (Dies), y solo entonces.
+--
+--  Teorema (Lemma_No_Lost_Notice): en cualquier historia de operaciones
+--  (las que solo añaden capabilities, Adds_Only, y Delete_Noting), si una
+--  marca hacia un endpoint estaba viva al principio y ya no lo está al
+--  final, alguno de los pasos avisó a ese endpoint. Ningún aviso se pierde.
+--
+--  Marcas nuevas (Hito 41). Un proceso que crea otro puede darle una
+--  capability de un endpoint con una marca nueva (Mint), si la suya tiene el
+--  derecho Grant. El kernel la saca de un contador (Next_Badge) que empieza
+--  en Minted_First (2**63) y solo sube; las marcas que concede el kernel
+--  (Grant_Badged) son menores que Minted_First. Toda capability lleva una
+--  marca menor que el contador (Badges_Below), lo que vale al empezar
+--  (Initial_Condition) y cada operación conserva (Fresh_Kept). Mint da el
+--  valor del contador y lo sube.
+--
+--  Teorema (Lemma_Never_Reused): en cualquier historia de operaciones que
+--  conserven Fresh_Kept, la marca que Mint daría en un momento no la llevó
+--  ninguna capability en ningún momento anterior. Un servidor nunca confunde
+--  a un cliente nuevo con uno que se fue, aunque aún no haya atendido su
+--  aviso.
+--
+--  Mint es, con Grant, la otra raíz de autoridad: crea una identidad nueva,
+--  no un derecho nuevo. La capability creada nombra el mismo endpoint, con
+--  derechos que ya tenía su origen (Minted), y nada más cambia.
+--
 --  No es reentrante: quien llama debe tener las interrupciones apagadas.
 
 pragma Unevaluated_Use_Of_Old (Allow);
 
 package Cap_Core with
   SPARK_Mode,
-  Abstract_State => State,
-  Initializes    => State
+  Abstract_State    => State,
+  Initializes       => State,
+  Initial_Condition => Badges_Below (Snapshot, Next_Snapshot)
 is
    type U64 is mod 2**64 with Size => 64;
 
@@ -39,7 +72,10 @@ is
    --  prioridad máxima que se puede pedir.
    --  Region: una región de memoria compartida (objeto = región - 1). Recv
    --  autoriza a mapearla para leer; Send, además, para escribir.
-   type Cap_Kind is (None, Endpoint, Console, Device, Sched, Region);
+   --  Program: autoriza a crear procesos con un programa (Hito 41).
+   --  Process: un proceso creado por otro; Recv deja saber cómo terminó y
+   --  Send, matarlo (Hito 41).
+   type Cap_Kind is (None, Endpoint, Console, Device, Sched, Region, Program, Process);
 
    type Cap is record
       Kind   : Cap_Kind;
@@ -57,8 +93,12 @@ is
    Status_Invalid  : constant U64 := 1;
    Status_Denied   : constant U64 := 2;
    Status_Occupied : constant U64 := 3;
+   Status_Exhausted : constant U64 := 4;
 
    No_Object : constant U64 := U64'Last;
+
+   --  Las marcas nuevas (Mint) van desde aquí; las del kernel, por debajo.
+   Minted_First : constant U64 := 2**63;
 
    Right_Send  : constant U64 := 1;
    Right_Recv  : constant U64 := 2;
@@ -71,14 +111,16 @@ is
      (Slot < U64 (Max_Slots));
 
    function Valid_Kind (Kind : U64) return Boolean is
-     (Kind >= 1 and then Kind <= 5);
+     (Kind >= 1 and then Kind <= 7);
 
    function Decode_Kind (Kind : U64) return Cap_Kind is
      (if Kind = 1 then Endpoint
       elsif Kind = 2 then Console
       elsif Kind = 3 then Device
       elsif Kind = 4 then Sched
-      else Region)
+      elsif Kind = 5 then Region
+      elsif Kind = 6 then Program
+      else Process)
    with Pre => Valid_Kind (Kind);
 
    function Has_Right (C : Cap; Right : U64) return Boolean is
@@ -138,6 +180,184 @@ is
      Ghost,
      Global => (Input => State);
 
+   --  El contador de marcas nuevas (Hito 41).
+   function Next_Snapshot return U64 with
+     Ghost,
+     Global => (Input => State);
+
+   ------------------------------------------------------------------
+   --  Marcas vivas y avisos (Hito 40)
+   ------------------------------------------------------------------
+
+   --  C es una capability del endpoint Object con la marca Badge.
+   function Badged_To (C : Cap; Object : Object_Id; Badge : U64) return Boolean is
+     (C.Kind = Endpoint and then C.Object = Object and then C.Badge = Badge)
+   with Ghost;
+
+   --  Alguien tiene todavía una capability de ese endpoint con esa marca.
+   function Badge_Live (S : Cap_Store; Object : Object_Id; Badge : U64) return Boolean is
+     (for some P in Proc_Id =>
+        (for some T in Slot_Id => Badged_To (S (P) (T), Object, Badge)))
+   with Ghost;
+
+   --  Vaciar el hueco (P, S) de Before dejó After sin ninguna capability con
+   --  la marca (no nula) que tenía hacia su endpoint.
+   function Dies (Before, After : Cap_Store; P : Proc_Id; S : Slot_Id) return Boolean is
+     (Before (P) (S).Kind = Endpoint
+      and then Before (P) (S).Badge /= 0
+      and then not Badge_Live (After, Before (P) (S).Object, Before (P) (S).Badge))
+   with Ghost;
+
+   --  Un paso que solo llena huecos vacíos: no quita ninguna capability.
+   function Adds_Only (After, Before : Cap_Store) return Boolean is
+     (for all P in Proc_Id =>
+        (for all S in Slot_Id =>
+           Before (P) (S).Kind = None or else After (P) (S) = Before (P) (S)))
+   with Ghost;
+
+   --  Un paso que vacía el hueco (P, S) y nada más, y que avisa (Notice) al
+   --  endpoint si con él murió la última capability con esa marca.
+   function Removes_One
+     (After, Before : Cap_Store; P : Proc_Id; S : Slot_Id; Notice : U64) return Boolean
+   is
+     (After (P) (S).Kind = None
+      and then
+        (for all Q in Proc_Id =>
+           (for all T in Slot_Id =>
+              (if Q /= P or else T /= S then After (Q) (T) = Before (Q) (T))))
+      and then (if Dies (Before, After, P, S) then Notice = U64 (Before (P) (S).Object)))
+   with Ghost;
+
+   function Step_Noted
+     (After, Before : Cap_Store; P : Proc_Id; S : Slot_Id; Notice : U64) return Boolean
+   is
+     (Adds_Only (After, Before) or else Removes_One (After, Before, P, S, Notice))
+   with Ghost;
+
+   --  Una historia de tablas; W (K) y N (K) son el hueco vaciado y el aviso
+   --  del paso que lleva de H (K) a H (K + 1) (sin uso si solo añade).
+   type Store_History is array (Natural range <>) of Cap_Store with Ghost;
+
+   type Place is record
+      Proc : Proc_Id;
+      Slot : Slot_Id;
+   end record with Ghost;
+
+   type Place_List is array (Natural range <>) of Place with Ghost;
+   type Notice_List is array (Natural range <>) of U64 with Ghost;
+
+   function Steps_Noted (H : Store_History; W : Place_List; N : Notice_List) return Boolean is
+     (H'First = W'First
+      and then H'First = N'First
+      and then H'Last = W'Last
+      and then H'Last = N'Last
+      and then
+        (for all K in H'Range =>
+           (if K < H'Last
+            then Step_Noted (H (K + 1), H (K), W (K).Proc, W (K).Slot, N (K)))))
+   with Ghost;
+
+   --  En un paso, si una marca muere, el paso avisa a su endpoint.
+   procedure Lemma_Step_Notice
+     (After, Before : Cap_Store;
+      P             : Proc_Id;
+      S             : Slot_Id;
+      Notice        : U64;
+      Object        : Object_Id;
+      Badge         : U64)
+   with
+     Ghost,
+     Global => null,
+     Pre    =>
+       Step_Noted (After, Before, P, S, Notice)
+       and then Badge /= 0
+       and then Badge_Live (Before, Object, Badge)
+       and then not Badge_Live (After, Object, Badge),
+     Post   => Notice = U64 (Object);
+
+   --  Ningún aviso se pierde: si al final de la historia ya no queda la
+   --  marca que había al principio, algún paso avisó a ese endpoint.
+   procedure Lemma_No_Lost_Notice
+     (H      : Store_History;
+      W      : Place_List;
+      N      : Notice_List;
+      Object : Object_Id;
+      Badge  : U64)
+   with
+     Ghost,
+     Global => null,
+     Pre    =>
+       H'Length >= 1
+       and then H'Last < Natural'Last
+       and then Steps_Noted (H, W, N)
+       and then Badge /= 0
+       and then Badge_Live (H (H'First), Object, Badge)
+       and then not Badge_Live (H (H'Last), Object, Badge),
+     Post   => (for some K in H'First .. H'Last - 1 => N (K) = U64 (Object));
+
+   ------------------------------------------------------------------
+   --  Marcas que nunca se repiten (Hito 41)
+   ------------------------------------------------------------------
+
+   --  Toda capability lleva una marca menor que Next, y Next está en el
+   --  rango de las marcas nuevas (así nunca es 0, que es no tener marca).
+   function Badges_Below (S : Cap_Store; Next : U64) return Boolean is
+     (Next >= Minted_First
+      and then
+        (for all P in Proc_Id =>
+           (for all T in Slot_Id => S (P) (T).Badge < Next)))
+   with Ghost;
+
+   --  Un paso que no baja el contador y conserva Badges_Below.
+   function Fresh_Kept (After, Before : Cap_Store; Next_After, Next_Before : U64) return Boolean is
+     (Next_After >= Next_Before
+      and then
+        (if Badges_Below (Before, Next_Before) then Badges_Below (After, Next_After)))
+   with Ghost;
+
+   --  Solo cambió el hueco (P, S).
+   function Changes_Only (After, Before : Cap_Store; P : Proc_Id; S : Slot_Id) return Boolean is
+     (for all Q in Proc_Id =>
+        (for all T in Slot_Id =>
+           (if Q /= P or else T /= S then After (Q) (T) = Before (Q) (T))))
+   with Ghost;
+
+   --  C es una capability nueva del mismo endpoint que Src, con la marca
+   --  Badge y derechos que Src tiene. Src debe tener Grant.
+   function Minted (Src, C : Cap; Badge : U64) return Boolean is
+     (Src.Kind = Endpoint
+      and then Src.Grant
+      and then C.Kind = Endpoint
+      and then C.Object = Src.Object
+      and then C.Badge = Badge
+      and then (if C.Send then Src.Send)
+      and then (if C.Recv then Src.Recv)
+      and then (if C.Grant then Src.Grant))
+   with Ghost;
+
+   --  Una historia de tablas con el valor del contador en cada momento.
+   type Next_List is array (Natural range <>) of U64 with Ghost;
+
+   function Steps_Fresh (H : Store_History; X : Next_List) return Boolean is
+     (H'First = X'First
+      and then H'Last = X'Last
+      and then
+        (for all K in H'Range =>
+           (if K < H'Last then Fresh_Kept (H (K + 1), H (K), X (K + 1), X (K)))))
+   with Ghost;
+
+   --  La marca que Mint daría en el momento K (X (K)) no la llevó ninguna
+   --  capability antes ni entonces.
+   procedure Lemma_Never_Reused (H : Store_History; X : Next_List; K : Natural) with
+     Ghost,
+     Global => null,
+     Pre    =>
+       H'Length >= 1
+       and then Steps_Fresh (H, X)
+       and then Badges_Below (H (H'First), X (H'First))
+       and then K in H'Range,
+     Post   => (for all J in H'First .. K => not Badge_Known (X (K), H (J)));
+
    --  Raíz de la autoridad: solo para el kernel. Exige un hueco libre.
    function Grant
      (Proc, Slot, Kind, Object, Rights : U64) return U64
@@ -145,25 +365,33 @@ is
      Side_Effects,
      Global        => (In_Out => State),
      Post          =>
-       (if Grant'Result = Status_Ok
-        then Valid_Proc (Proc)
-          and then Others_Unchanged (Snapshot, Snapshot'Old, Proc_Id (Proc))),
+       Adds_Only (Snapshot, Snapshot'Old)
+       and then Fresh_Kept (Snapshot, Snapshot'Old, Next_Snapshot, Next_Snapshot'Old)
+       and then
+         (if Grant'Result = Status_Ok
+          then Valid_Proc (Proc)
+            and then Others_Unchanged (Snapshot, Snapshot'Old, Proc_Id (Proc))),
      Export,
      Convention    => C,
      External_Name => "fb_cap_grant";
 
-   --  Como Grant, con una marca. Solo para el kernel.
+   --  Como Grant, con una marca. Solo para el kernel, y menor que
+   --  Minted_First: Mint nunca la repetirá.
    function Grant_Badged
      (Proc, Slot, Kind, Object, Rights, Badge : U64) return U64
    with
      Side_Effects,
      Global        => (In_Out => State),
      Post          =>
-       (if Grant_Badged'Result = Status_Ok
-        then Valid_Proc (Proc)
-          and then Valid_Slot (Slot)
-          and then Snapshot (Proc_Id (Proc)) (Slot_Id (Slot)).Badge = Badge
-          and then Others_Unchanged (Snapshot, Snapshot'Old, Proc_Id (Proc))),
+       Adds_Only (Snapshot, Snapshot'Old)
+       and then Fresh_Kept (Snapshot, Snapshot'Old, Next_Snapshot, Next_Snapshot'Old)
+       and then
+         (if Grant_Badged'Result = Status_Ok
+          then Valid_Proc (Proc)
+            and then Valid_Slot (Slot)
+            and then Badge < Minted_First
+            and then Snapshot (Proc_Id (Proc)) (Slot_Id (Slot)).Badge = Badge
+            and then Others_Unchanged (Snapshot, Snapshot'Old, Proc_Id (Proc))),
      Export,
      Convention    => C,
      External_Name => "fb_cap_grant_badged";
@@ -258,6 +486,8 @@ is
      Global        => (In_Out => State),
      Post          =>
        Covered (Snapshot, Snapshot'Old)
+       and then Adds_Only (Snapshot, Snapshot'Old)
+       and then Fresh_Kept (Snapshot, Snapshot'Old, Next_Snapshot, Next_Snapshot'Old)
        and then
          (if Valid_Proc (Proc)
           then Others_Unchanged (Snapshot, Snapshot'Old, Proc_Id (Proc)))
@@ -279,6 +509,8 @@ is
      Global        => (In_Out => State),
      Post          =>
        Covered (Snapshot, Snapshot'Old)
+       and then Adds_Only (Snapshot, Snapshot'Old)
+       and then Fresh_Kept (Snapshot, Snapshot'Old, Next_Snapshot, Next_Snapshot'Old)
        and then
          (if Valid_Proc (To_Proc)
           then Others_Unchanged (Snapshot, Snapshot'Old, Proc_Id (To_Proc)))
@@ -294,33 +526,126 @@ is
      Convention    => C,
      External_Name => "fb_cap_transfer";
 
-   function Delete (Proc, Slot : U64) return U64 with
-     Side_Effects,
+   --  Vacía un hueco: la única operación que quita capabilities (también al
+   --  morir un proceso, hueco a hueco). Gone es el endpoint al que hay que
+   --  avisar si con ella murió la última capability con esa marca hacia él,
+   --  o No_Object si no murió ninguna.
+   procedure Delete_Noting (Proc, Slot : U64; Status, Gone : out U64) with
      Global        => (In_Out => State),
      Post          =>
        Covered (Snapshot, Snapshot'Old)
+       and then Fresh_Kept (Snapshot, Snapshot'Old, Next_Snapshot, Next_Snapshot'Old)
        and then
-         (if Delete'Result = Status_Ok
+         (if Status = Status_Ok
           then Valid_Proc (Proc)
             and then Valid_Slot (Slot)
-            and then Snapshot (Proc_Id (Proc)) (Slot_Id (Slot)).Kind = None
-            and then Others_Unchanged (Snapshot, Snapshot'Old, Proc_Id (Proc))),
+            and then Snapshot'Old (Proc_Id (Proc)) (Slot_Id (Slot)).Kind /= None
+            and then Removes_One
+                       (Snapshot, Snapshot'Old, Proc_Id (Proc), Slot_Id (Slot), Gone)
+            --  Y solo avisa si de verdad murió la última.
+            and then
+              (Gone = No_Object
+               or else Dies (Snapshot'Old, Snapshot, Proc_Id (Proc), Slot_Id (Slot)))
+          else Snapshot = Snapshot'Old
+            and then Gone = No_Object
+            and then (Status = Status_Invalid or else Status = Status_Denied)),
      Export,
      Convention    => C,
-     External_Name => "fb_cap_delete";
+     External_Name => "fb_cap_delete_noting";
 
-   --  Vacía la tabla de un proceso que termina.
-   function Clear (Proc : U64) return U64 with
+   --  1 si alguna capability del endpoint Object lleva la marca Badge, 0 si
+   --  no. El servidor lo pregunta al recibir un aviso, por cada cliente.
+   function Badge_Live_At (Object, Badge : U64) return U64 with
+     Global        => (Input => State),
+     Post          =>
+       (if Object < U64 (Max_Objects)
+        then Badge_Live_At'Result <= 1
+          and then
+            (Badge_Live_At'Result = 1)
+            = Badge_Live (Snapshot, Object_Id (Object), Badge)
+        else Badge_Live_At'Result = 0),
+     Export,
+     Convention    => C,
+     External_Name => "fb_cap_badge_live";
+
+   --  Copia una capability de un proceso a otro con los derechos pedidos,
+   --  como Derive entre dos procesos: se rechaza si pide alguno que el
+   --  origen no tiene. Conserva la marca. Para dar capabilities a un hijo.
+   function Give (From_Proc, From_Slot, To_Proc, To_Slot, Rights : U64) return U64 with
      Side_Effects,
      Global        => (In_Out => State),
      Post          =>
        Covered (Snapshot, Snapshot'Old)
+       and then Adds_Only (Snapshot, Snapshot'Old)
+       and then Fresh_Kept (Snapshot, Snapshot'Old, Next_Snapshot, Next_Snapshot'Old)
        and then
-         (if Clear'Result = Status_Ok
-          then Valid_Proc (Proc)
-            and then (for all S in Slot_Id => Snapshot (Proc_Id (Proc)) (S).Kind = None)),
+         (if Valid_Proc (To_Proc)
+          then Others_Unchanged (Snapshot, Snapshot'Old, Proc_Id (To_Proc)))
+       and then
+         (if Give'Result = Status_Ok
+          then Valid_Proc (From_Proc)
+            and then Valid_Proc (To_Proc)
+            and then Valid_Slot (From_Slot)
+            and then Valid_Slot (To_Slot)
+            and then Subsumes
+                       (Snapshot'Old (Proc_Id (From_Proc)) (Slot_Id (From_Slot)),
+                        Snapshot (Proc_Id (To_Proc)) (Slot_Id (To_Slot)))),
      Export,
      Convention    => C,
-     External_Name => "fb_cap_clear";
+     External_Name => "fb_cap_give";
+
+   --  Como Give para un endpoint, pero con una marca nueva (Badge): la de
+   --  ninguna capability que haya existido. El origen debe tener Grant.
+   procedure Mint
+     (From_Proc, From_Slot, To_Proc, To_Slot, Rights : U64;
+      Status, Badge                                   : out U64)
+   with
+     Global        => (In_Out => State),
+     Post          =>
+       Adds_Only (Snapshot, Snapshot'Old)
+       and then Fresh_Kept (Snapshot, Snapshot'Old, Next_Snapshot, Next_Snapshot'Old)
+       and then
+         (if Status = Status_Ok
+          then Valid_Proc (From_Proc)
+            and then Valid_Proc (To_Proc)
+            and then Valid_Slot (From_Slot)
+            and then Valid_Slot (To_Slot)
+            and then Changes_Only (Snapshot, Snapshot'Old, Proc_Id (To_Proc), Slot_Id (To_Slot))
+            and then Minted
+                       (Snapshot'Old (Proc_Id (From_Proc)) (Slot_Id (From_Slot)),
+                        Snapshot (Proc_Id (To_Proc)) (Slot_Id (To_Slot)),
+                        Badge)
+            and then Badge = Next_Snapshot'Old
+            and then Next_Snapshot = Badge + 1
+            --  Nueva de verdad: ninguna capability la llevaba.
+            and then
+              (if Badges_Below (Snapshot'Old, Next_Snapshot'Old)
+               then Badge >= Minted_First and then not Badge_Known (Badge, Snapshot'Old))
+          else Snapshot = Snapshot'Old
+            and then Next_Snapshot = Next_Snapshot'Old
+            and then Badge = 0
+            and then Status in Status_Invalid | Status_Denied | Status_Occupied | Status_Exhausted),
+     Export,
+     Convention    => C,
+     External_Name => "fb_cap_mint";
+
+   --  1 si toda capability lleva una marca menor que el contador, 0 si no.
+   --  Para las pruebas: debe ser 1 siempre.
+   function Badges_Ok return U64 with
+     Global        => (Input => State),
+     Post          =>
+       Badges_Ok'Result <= 1
+       and then (Badges_Ok'Result = 1) = Badges_Below (Snapshot, Next_Snapshot),
+     Export,
+     Convention    => C,
+     External_Name => "fb_cap_badges_ok";
+
+   --  El contador: la marca que dará el próximo Mint.
+   function Next_Badge return U64 with
+     Global        => (Input => State),
+     Post          => Next_Badge'Result = Next_Snapshot,
+     Export,
+     Convention    => C,
+     External_Name => "fb_cap_next_badge";
 
 end Cap_Core;

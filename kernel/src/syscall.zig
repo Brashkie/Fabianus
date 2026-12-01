@@ -6,6 +6,7 @@
 //! Toda operación con autoridad exige una capability. Solo exit, yield y la
 //! consulta del propio identificador no afectan a nada más que al proceso.
 
+const std = @import("std");
 const abi = @import("abi.zig").c;
 const device = @import("device.zig");
 const ipc = @import("ipc.zig");
@@ -83,6 +84,27 @@ fn schedSet(cap: u64, level: u64, budget: u64) u64 {
     return 0;
 }
 
+/// Si alguna capability del endpoint lleva aún la marca (Hito 40). Solo
+/// para quien puede recibir por él: su servidor.
+fn badgeLive(cap: u64, badge: u64) u64 {
+    const endpoint = abi.fb_cap_check(process.currentSpace(), cap, abi.FB_CAP_ENDPOINT, abi.FB_RIGHT_RECV);
+    if (endpoint == abi.FB_CAP_NO_OBJECT) return abi.FB_ERR_CAP;
+    return abi.fb_cap_badge_live(endpoint, badge);
+}
+
+/// FB_SYS_SPAWN (Hito 41): copia la petición y crea el hijo.
+fn spawn(cap: u64, address: u64, argument: u64) u64 {
+    const space = process.currentSpace();
+    var header: [abi.FB_SPAWN_HEADER_WORDS]u64 = undefined;
+    if (!copyFromUser(space, address, std.mem.asBytes(&header))) return abi.FB_ERR_FAULT;
+    const count = header[2];
+    if (count > abi.FB_CAP_SLOTS) return abi.FB_ERR_INVALID;
+    var entries: [abi.FB_CAP_SLOTS]process.SpawnEntry = undefined;
+    const bytes = std.mem.sliceAsBytes(entries[0..count]);
+    if (!copyFromUser(space, address +% @sizeOf(@TypeOf(header)), bytes)) return abi.FB_ERR_FAULT;
+    return process.spawnChild(space, cap, header[0], header[1], entries[0..count], argument);
+}
+
 pub fn handle(frame: *abi.fb_trap_frame) void {
     // En Debug, como la comprobación de derechos del planificador: toda
     // llamada al sistema toca estado compartido y va con el cerrojo global.
@@ -113,7 +135,11 @@ pub fn handle(frame: *abi.fb_trap_frame) void {
         abi.FB_SYS_IRQ_BIND => device.bind(a0, frame.regs[reg_a1]),
         abi.FB_SYS_IRQ_ACK => device.acknowledge(a0),
         abi.FB_SYS_CAP_DERIVE => capStatus(abi.fb_cap_derive(process.currentSpace(), a0, frame.regs[reg_a1], frame.regs[reg_a2])),
-        abi.FB_SYS_CAP_DELETE => capStatus(abi.fb_cap_delete(process.currentSpace(), a0)),
+        abi.FB_SYS_CAP_DELETE => capStatus(process.deleteCap(process.currentSpace(), a0)),
+        abi.FB_SYS_BADGE_LIVE => badgeLive(a0, frame.regs[reg_a1]),
+        abi.FB_SYS_SPAWN => spawn(a0, frame.regs[reg_a1], frame.regs[reg_a2]),
+        abi.FB_SYS_PROC_STATUS => process.childStatus(frame),
+        abi.FB_SYS_PROC_KILL => process.killChild(a0),
         abi.FB_SYS_YIELD => blk: {
             thread.yield();
             break :blk 0;
