@@ -231,7 +231,8 @@
 #define FB_USER_BASE 0x100000000
 #define FB_USER_LIMIT 0x4000000000
 #define FB_USER_STACK_TOP 0x101000000
-#define FB_USER_STACK_PAGES 4
+/* La pila: sus páginas llegan, a cero, en el primer acceso (Hito 44). */
+#define FB_USER_STACK_PAGES 16
 #define FB_USER_DEVICE_BASE 0x102000000
 /* Donde los programas de prueba mapean una región compartida. */
 #define FB_USER_SHARED_BASE 0x104000000
@@ -303,6 +304,38 @@
 /* a0 = capability Process con Send: el proceso muere en cuanto el kernel
    lo alcance, aunque esté esperando. Devuelve 0 (también si ya murió). */
 #define FB_SYS_PROC_KILL 25
+/* Lanzar un programa ELF leído de un archivo (Hito 42). a0 = capability
+   Program con Send cuyo objeto es FB_PROGRAM_ELF (el cargador), a1 =
+   dirección de la petición (como FB_SYS_SPAWN), a2 = argumento del hijo,
+   a3 = capability de una región con Recv que tiene el archivo desde su
+   primera página, a4 = su longitud en bytes. El kernel copia la primera
+   página antes de mirarla y solo carga lo que fb_elf_check acepta (ver
+   spark/src/elf_check.ads): un ejecutable estático de RISC-V de 64 bits
+   con sus segmentos dentro de [FB_ELF_IMAGE_BASE, FB_ELF_IMAGE_LIMIT), que
+   no se pisan y nunca son a la vez escribibles y ejecutables. Los bytes de
+   los segmentos se copian de la región a páginas propias del hijo. Devuelve
+   lo mismo que FB_SYS_SPAWN; un ELF que no vale da FB_ERR_INVALID. */
+#define FB_SYS_SPAWN_ELF 26
+/* Imágenes selladas (Hito 43): un programa ELF ya comprobado y cargado una
+   vez, cuyo código comparten todos los procesos que lo ejecutan.
+   IMAGE_CREATE: a0 = el cargador (como FB_SYS_SPAWN_ELF), a1 = región con
+   Recv que tiene el archivo, a2 = su longitud, a3 = hueco libre donde
+   recibir la imagen. El kernel comprueba el ELF y copia sus segmentos a
+   una región sellada: las páginas de código y de constantes enteras, y las
+   de datos que tienen bytes del archivo (hasta FB_IMAGE_MAX_PAGES en
+   total). Nadie podrá escribirla. La imagen es una capability de región con
+   Recv y Grant: se puede dar a otros procesos, y mapear para leer.
+   Devuelve 0, FB_ERR_CAP, FB_ERR_INVALID (hueco ocupado, ELF que no vale o
+   demasiado grande) o FB_ERR_BUSY (no quedan regiones o memoria). */
+#define FB_SYS_IMAGE_CREATE 27
+/* SPAWN_IMAGE: a0 = capability de una imagen con Recv, a1 = petición y
+   a2 = argumento, como FB_SYS_SPAWN. El código y las constantes del hijo
+   son las páginas de la imagen, sin copiarlas; sus datos, páginas propias
+   copiadas de la imagen. No hace falta el cargador: quien tiene la imagen
+   puede lanzar ese programa, y nada más. Devuelve lo mismo que
+   FB_SYS_SPAWN; una región que no es una imagen da FB_ERR_INVALID. */
+#define FB_SYS_SPAWN_IMAGE 28
+#define FB_IMAGE_MAX_PAGES FB_USPACE_MAX_REGION_PAGES
 #define FB_SPAWN_MINT 1
 #define FB_SPAWN_HEADER_WORDS 3
 #define FB_SPAWN_ENTRY_WORDS 4
@@ -313,8 +346,20 @@
    Process). Uno muerto queda como zombi, con su resultado, mientras alguna
    capability lo nombre; su memoria ya está libre. */
 #define FB_PROC_RECORDS 4
-/* Programas que el kernel deja lanzar (el objeto de una capability Program). */
-#define FB_PROGRAMS 4
+/* Programas que el kernel deja lanzar (el objeto de una capability Program,
+   de 0 a FB_PROGRAMS - 1). */
+#define FB_PROGRAMS 3
+/* El objeto de la capability Program que deja cargar programas ELF (Hito
+   42): el último que admite Cap_Core (Max_Objects). */
+#define FB_PROGRAM_ELF 3
+/* Deben coincidir con spark/src/elf_check.ads. */
+#define FB_ELF_HEADER_BYTES 4096
+#define FB_ELF_MAX_BYTES 65536
+#define FB_ELF_MAX_SEGMENTS 4
+#define FB_ELF_IMAGE_BASE 0x100000000UL
+#define FB_ELF_IMAGE_LIMIT 0x100040000UL
+#define FB_ELF_OK 0
+#define FB_ELF_INVALID 1
 #define FB_SYS_WRITE_MAX 256
 #define FB_ERR_NOSYS 0xffffffffffffffff
 #define FB_ERR_FAULT 0xfffffffffffffffe
@@ -480,14 +525,16 @@ uint64_t fb_uspace_destroy(uint64_t space);
 /* Mapea los registros de un dispositivo (FB_DEVICE_*) en un solo espacio a
    la vez. Devuelve FB_USPACE_*. */
 uint64_t fb_uspace_map_device(uint64_t space, uint64_t device, uint64_t va);
-/* Regiones compartidas. Crear devuelve la región (1 .. 4) o 0; frame, la
-   dirección física de una página o 0; in_use, 1 si algún espacio está unido.
-   Las demás devuelven FB_USPACE_*. */
-uint64_t fb_uspace_region_create(uint64_t pages);
+/* Regiones compartidas. Crear devuelve la región (1 .. 4) o 0 (seal: 1 si
+   nace sellada, Hito 43); frame, la dirección física de una página o 0;
+   in_use, 1 si algún espacio está unido. Las demás devuelven FB_USPACE_*.
+   map recibe un FB_PERM_*: una región sellada nunca con escritura y solo
+   una sellada con ejecución; frame_for no da las de una región sellada. */
+uint64_t fb_uspace_region_create(uint64_t pages, uint64_t seal);
 uint64_t fb_uspace_region_frame(uint64_t region, uint64_t page);
 uint64_t fb_uspace_region_attach(uint64_t space, uint64_t region);
 uint64_t fb_uspace_region_map(uint64_t space, uint64_t region, uint64_t page, uint64_t va,
-                              uint64_t writable);
+                              uint64_t perm);
 uint64_t fb_uspace_region_in_use(uint64_t region);
 /* Como region_frame, pero solo si el espacio está unido a la región. */
 uint64_t fb_uspace_region_frame_for(uint64_t space, uint64_t region, uint64_t page);
@@ -664,6 +711,29 @@ void fb_fs_open(struct fb_fs_client *table, uint64_t badge, uint64_t file, uint6
 void fb_fs_resolve(const struct fb_fs_client *table, uint64_t badge, uint64_t handle, uint64_t *file, uint64_t *gen, uint64_t *status);
 void fb_fs_close(struct fb_fs_client *table, uint64_t badge, uint64_t handle, uint64_t *status);
 void fb_fs_detach(struct fb_fs_client *table, uint64_t badge);
+
+/* Programas ELF (Hito 42, spark/src/elf_check.ads). Un segmento que cargar:
+   memsz bytes desde vaddr, los filesz primeros del archivo desde offset y
+   el resto a cero, con permisos FB_PERM_*. */
+struct fb_elf_segment {
+    uint64_t vaddr;
+    uint64_t memsz;
+    uint64_t offset;
+    uint64_t filesz;
+    uint64_t perm;
+};
+void fb_elf_check(const uint8_t *header, uint64_t length, struct fb_elf_segment *segments,
+                  uint64_t *count, uint64_t *start, uint64_t *status);
+
+/* Páginas bajo demanda (Hito 44, spark/src/demand_map.ads). El kernel
+   reserva la pila y las páginas de .bss de cada espacio; un fallo de
+   lectura o escritura en una reserva recibe un marco a cero. */
+#define FB_DEMAND_OK 0UL
+#define FB_DEMAND_INVALID 1UL
+#define FB_DEMAND_MAX_RESERVES 5
+void fb_demand_clear(uint64_t space);
+uint64_t fb_demand_add(uint64_t space, uint64_t low, uint64_t high);
+uint64_t fb_demand_find(uint64_t space, uint64_t va);
 
 /* Autopruebas en ensamblador. Devuelven 0 si todo fue bien. */
 uint64_t fb_selftest_callee_saved(void (*call)(void), uint64_t seed);

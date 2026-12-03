@@ -27,6 +27,11 @@
 --  Una región solo se libera cuando ningún espacio está unido. Quién puede
 --  unirse lo decide el kernel con una capability (Cap_Core).
 --
+--  Regiones selladas (Hito 43): el kernel las llena al crearlas. Ningún
+--  espacio puede mapearlas con escritura ni recibir su dirección para DMA, y
+--  solo ellas pueden mapearse con ejecución (Lemma_Sealed): así varios
+--  procesos comparten el código de un programa.
+--
 --  No es reentrante: quien llama debe tener las interrupciones apagadas.
 
 pragma Unevaluated_Use_Of_Old (Allow);
@@ -172,6 +177,21 @@ is
      Ghost,
      Global => (Input => State);
 
+   --  La región R está sellada (Hito 43): su contenido lo puso el kernel al
+   --  crearla y nadie puede cambiarlo.
+   function Is_Sealed (R : Region_Tag) return Boolean with
+     Ghost,
+     Global => (Input => State);
+
+   --  El marco es de una región, o de una región sellada.
+   function In_Region (Ppn : U64) return Boolean with
+     Ghost,
+     Global => (Input => State);
+
+   function Sealed_Frame (Ppn : U64) return Boolean with
+     Ghost,
+     Global => (Input => State);
+
    --  Toda traducción existente es una hoja de usuario sobre un marco propio.
    procedure Lemma_Walk_Owned (S : Space_Id; Va : U64) with
      Ghost,
@@ -210,6 +230,20 @@ is
        and then Walk (B, Va_B) /= 0
        and then Private_To (Ppn_Of (Walk (A, Va_A)), A),
      Post   => Ppn_Of (Walk (A, Va_A)) /= Ppn_Of (Walk (B, Va_B));
+
+   --  Teorema del código compartido (Hito 43): ningún espacio puede escribir
+   --  un marco de una región sellada, y solo los marcos de una región sellada
+   --  pueden ejecutarse desde una región. Varios procesos pueden compartir así
+   --  el código de un programa sin que ninguno pueda cambiárselo a otro.
+   procedure Lemma_Sealed (S : Space_Id; Va : U64) with
+     Ghost,
+     Global => (Input => State),
+     Pre    => Invariant and then In_User_Window (Va) and then Walk (S, Va) /= 0,
+     Post   =>
+       (if Sealed_Frame (Ppn_Of (Walk (S, Va))) then (Walk (S, Va) and Flag_W) = 0)
+       and then
+         (if In_Region (Ppn_Of (Walk (S, Va))) and then (Walk (S, Va) and Flag_X) /= 0
+          then Sealed_Frame (Ppn_Of (Walk (S, Va))));
 
    --  Solo puede completarse una vez. La reserva de tablas debe estar por
    --  debajo de los marcos, y las entradas del kernel deben ser punteros.
@@ -317,7 +351,9 @@ is
    --  espacio unido. Devuelve su número (1 .. Max_Regions) o 0 si no quedan
    --  regiones o marcos; entonces no se queda con nada. Quien llama debe
    --  poner las páginas a cero (Region_Frame) antes de que nadie las vea.
-   function Region_Create (Pages : U64) return U64 with
+   --  Con Seal distinto de 0 la región nace sellada: quien llama la llena
+   --  antes de concederla, y después nadie puede escribirla.
+   function Region_Create (Pages, Seal : U64) return U64 with
      Side_Effects,
      Global        => (In_Out => (State, Frame_Gate.State)),
      Pre           => Invariant,
@@ -328,6 +364,7 @@ is
          (if Region_Create'Result /= 0
           then Pages in 1 .. U64 (Max_Region_Pages)
             and then Pages_Of (Tag_Of (Region_Create'Result)) = Pages
+            and then Is_Sealed (Tag_Of (Region_Create'Result)) = (Seal /= 0)
             and then
               (for all S in Space_Id => not Attached_To (Tag_Of (Region_Create'Result), S))),
      Export,
@@ -365,9 +402,11 @@ is
      Convention    => C,
      External_Name => "fb_uspace_region_attach";
 
-   --  Mapea la página Page de la región en Va, solo lectura o lectura y
-   --  escritura (nunca ejecución). Solo si el espacio está unido a la región.
-   function Region_Map (Space, Region, Page, Va, Writable : U64) return U64 with
+   --  Mapea la página Page de la región en Va con el permiso Perm_Code (1 lectura,
+   --  2 lectura y escritura, 3 lectura y ejecución). Solo si el espacio está
+   --  unido a la región; una región sellada nunca con escritura, y solo una
+   --  sellada con ejecución.
+   function Region_Map (Space, Region, Page, Va, Perm_Code : U64) return U64 with
      Side_Effects,
      Global        => (In_Out => State),
      Pre           => Invariant,
@@ -382,8 +421,11 @@ is
             and then Page < Pages_Of (Tag_Of (Region))
             and then Walk (Space_Id (Space), Va) /= 0
             and then Is_User_Leaf (Walk (Space_Id (Space), Va))
-            and then (Walk (Space_Id (Space), Va) and Flag_X) = 0
-            and then ((Walk (Space_Id (Space), Va) and Flag_W) /= 0) = (Writable /= 0)),
+            and then Valid_Perm (Perm_Code)
+            and then ((Walk (Space_Id (Space), Va) and Flag_X) /= 0) = (Perm_Code = 3)
+            and then ((Walk (Space_Id (Space), Va) and Flag_W) /= 0) = (Perm_Code = 2)
+            and then (if Perm_Code = 2 then not Is_Sealed (Tag_Of (Region)))
+            and then (if Perm_Code = 3 then Is_Sealed (Tag_Of (Region)))),
      Export,
      Convention    => C,
      External_Name => "fb_uspace_region_map";
@@ -401,6 +443,7 @@ is
           and then Attached_To (Tag_Of (Region), Space_Id (Space))
           and then Page < Pages_Of (Tag_Of (Region))
           and then Region_Frame_For'Result mod Page_Bytes = 0
+          and then not Is_Sealed (Tag_Of (Region))
           and then Shared_By (Region_Frame_For'Result / Page_Bytes, Space_Id (Space), Space_Id (Space))),
      Export,
      Convention    => C,

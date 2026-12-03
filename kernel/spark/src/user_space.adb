@@ -2,7 +2,7 @@
 package body User_Space with
   SPARK_Mode,
   Refined_State =>
-    (State => (Pool, Info, Owner, List, Count_Of, Slot_Of, Device_Owner, Attached, Kernel, Pool_Ppn, Frame_Base, Frame_Count, Ready))
+    (State => (Pool, Info, Owner, List, Count_Of, Slot_Of, Device_Owner, Attached, Sealed, Kernel, Pool_Ppn, Frame_Base, Frame_Count, Ready))
 is
    use type Frame_Gate.U64;
 
@@ -35,11 +35,17 @@ is
    --  Qué espacios están unidos a cada región.
    type Attach_Map is array (Region_Tag, Space_Id) of Boolean;
 
+   --  Regiones selladas (Hito 43): su contenido lo pone el kernel al crearlas
+   --  y nadie lo cambia después.
+   type Seal_Map is array (Region_Tag) of Boolean;
+
    --  Lo que un espacio puede tener mapeado además de sus marcos: el
-   --  dispositivo, si es suyo, y las regiones a las que está unido.
+   --  dispositivo, si es suyo, y las regiones a las que está unido. Y cómo:
+   --  una región sellada nunca con escritura, y solo una sellada con ejecución.
    type Access_Rights is record
       Dev   : Device_Map;
       Links : Attach_Map;
+      Seal  : Seal_Map;
    end record;
 
    Empty_Tables : constant Space_Tables := (others => (others => 0));
@@ -72,6 +78,7 @@ is
    Slot_Of  : Slot_Map := (others => 0);
    Device_Owner : Device_Map := (others => No_Owner);
    Attached : Attach_Map := (others => (others => False));
+   Sealed : Seal_Map := (others => False);
    Kernel : Kernel_Root := (others => 0);
    Pool_Ppn : U64 := 0;
    Frame_Base : U64 := 0;
@@ -170,7 +177,26 @@ is
          and then Uses (O (Frame_Number (Ppn - Base)), S, Dev)))
    with Ghost;
 
-   --  Cada hoja apunta a una página cuyo dueño es este espacio.
+   --  Una hoja sobre un marco de una región: sin escritura si la región está
+   --  sellada, y con ejecución solo si lo está.
+   function Seal_Ok
+     (E     : U64;
+      Base  : U64;
+      Count : U64;
+      O     : Owner_Map;
+      Dev   : Access_Rights) return Boolean
+   is
+     (if Frame_In (Ppn_Of (E), Base, Count)
+        and then Ppn_Of (E) - Base < U64 (Max_Frames)
+        and then O (Frame_Number (Ppn_Of (E) - Base)) in Region_Tag
+      then
+        (if Dev.Seal (O (Frame_Number (Ppn_Of (E) - Base)))
+         then (E and Flag_W) = 0
+         else (E and Flag_X) = 0))
+   with Ghost;
+
+   --  Cada hoja apunta a una página cuyo dueño es este espacio, con los
+   --  permisos que su región admite.
    function Frames_Owned
      (T     : Space_Tables;
       S     : Space_Id;
@@ -182,13 +208,14 @@ is
      (for all X in Leaf_Slot =>
         (for all E in Entry_Index =>
            (if T (X) (E) /= 0
-            then Owned_Ppn (Ppn_Of (T (X) (E)), S, Base, Count, O, Dev))))
+            then Owned_Ppn (Ppn_Of (T (X) (E)), S, Base, Count, O, Dev)
+              and then Seal_Ok (T (X) (E), Base, Count, O, Dev))))
    with
      Ghost,
      Annotate => (GNATprove, Hide_Info, "Expression_Function_Body");
 
    function Rights return Access_Rights is
-     (Access_Rights'(Dev => Device_Owner, Links => Attached))
+     (Access_Rights'(Dev => Device_Owner, Links => Attached, Seal => Sealed))
    with Ghost;
 
    function Kernel_Entry_Ok (E : U64) return Boolean is
@@ -287,6 +314,16 @@ is
       and then Owner (Frame_Number (Ppn - Frame_Base)) = S);
 
    function Pages_Of (R : Region_Tag) return U64 is (U64 (Count_Of (R)));
+
+   function Is_Sealed (R : Region_Tag) return Boolean is (Sealed (R));
+
+   function In_Region (Ppn : U64) return Boolean is
+     (Frame_In (Ppn, Frame_Base, Frame_Count)
+      and then Ppn - Frame_Base < U64 (Max_Frames)
+      and then Owner (Frame_Number (Ppn - Frame_Base)) in Region_Tag);
+
+   function Sealed_Frame (Ppn : U64) return Boolean is
+     (In_Region (Ppn) and then Sealed (Owner (Frame_Number (Ppn - Frame_Base))));
 
    ---------------------------------------------------------------------------
    --  Lemas. Cada uno recibe por parámetro solo lo que necesita.
@@ -463,6 +500,7 @@ is
      Global => null,
      Pre    => Frames_Owned (T, S, Base, Count, O, Dev) and then T (Leaf) (Index) /= 0,
      Post   => Owned_Ppn (Ppn_Of (T (Leaf) (Index)), S, Base, Count, O, Dev)
+       and then Seal_Ok (T (Leaf) (Index), Base, Count, O, Dev)
    is
       pragma Annotate (GNATprove, Unhide_Info, "Expression_Function_Body", Frames_Owned);
    begin
@@ -615,6 +653,7 @@ is
      Pre    =>
        Frames_Owned (T, S, Base, Count, O, Dev)
        and then not Uses (O (F), S, Dev)
+       and then (for all D in Device_Id => not Frame_In (Device_Ppn (D), Base, Count))
        and then (for all G in Frame_Number => (if G /= F then O2 (G) = O (G))),
      Post   => Frames_Owned (T, S, Base, Count, O2, Dev)
    is
@@ -640,6 +679,7 @@ is
        (for all X in Space_Id =>
           (if X /= S then Frames_Owned (Tables (X), X, Base, Count, O, Dev)))
        and then (for all X in Space_Id => (if X /= S then not Uses (O (F), X, Dev)))
+       and then (for all D in Device_Id => not Frame_In (Device_Ppn (D), Base, Count))
        and then (for all G in Frame_Number => (if G /= F then O2 (G) = O (G))),
      Post   =>
        (for all X in Space_Id =>
@@ -674,7 +714,8 @@ is
        Frames_Owned (T, S, Base, Count, O, Dev)
        and then Only_Changed (T, T2, Leaf, Index)
        and then Owned_Ppn (Ppn, S, Base, Count, O, Dev)
-       and then Ppn_Of (T2 (Leaf) (Index)) = Ppn,
+       and then Ppn_Of (T2 (Leaf) (Index)) = Ppn
+       and then Seal_Ok (T2 (Leaf) (Index), Base, Count, O, Dev),
      Post   => Frames_Owned (T2, S, Base, Count, O, Dev)
    is
       pragma Annotate (GNATprove, Unhide_Info, "Expression_Function_Body", Frames_Owned);
@@ -697,7 +738,8 @@ is
      Pre    =>
        Frames_Owned (T, S, Base, Count, O, Dev)
        and then (for all E in Device_Id => (if Dev.Dev (E) = S then Dev2.Dev (E) = S))
-       and then Dev2.Links = Dev.Links,
+       and then Dev2.Links = Dev.Links
+       and then Dev2.Seal = Dev.Seal,
      Post   => Frames_Owned (T, S, Base, Count, O, Dev2)
    is
       pragma Annotate (GNATprove, Unhide_Info, "Expression_Function_Body", Frames_Owned);
@@ -726,7 +768,8 @@ is
             or else
               ((Dev.Dev (E) = S or else Dev.Dev (E) = No_Owner)
                and then (Dev2.Dev (E) = S or else Dev2.Dev (E) = No_Owner)))
-       and then Dev2.Links = Dev.Links,
+       and then Dev2.Links = Dev.Links
+       and then Dev2.Seal = Dev.Seal,
      Post   =>
        (for all X in Space_Id =>
           (if X /= S then Frames_Owned (Tables (X), X, Base, Count, O, Dev2)))
@@ -758,6 +801,7 @@ is
      Pre    =>
        Frames_Owned (T, S, Base, Count, O, Dev)
        and then Dev2.Dev = Dev.Dev
+       and then Dev2.Seal = Dev.Seal
        and then (for all R in Region_Tag => (if Dev.Links (R, S) then Dev2.Links (R, S))),
      Post   => Frames_Owned (T, S, Base, Count, O, Dev2)
    is
@@ -783,6 +827,7 @@ is
        (for all X in Space_Id =>
           (if X /= S then Frames_Owned (Tables (X), X, Base, Count, O, Dev)))
        and then Dev2.Dev = Dev.Dev
+       and then Dev2.Seal = Dev.Seal
        and then
          (for all X in Space_Id =>
             (if X /= S
@@ -802,6 +847,64 @@ is
                then Frames_Owned (Tables (Y), Y, Base, Count, O, Dev2)));
       end loop;
    end Lemma_Links_Others;
+
+   --  Sellar (o no) una región a la que S no está unido: S no tiene mapeado
+   --  ningún marco suyo, así que sus hojas siguen siendo válidas.
+   procedure Lemma_Seal_Change
+     (T     : Space_Tables;
+      S     : Space_Id;
+      Base  : U64;
+      Count : U64;
+      O     : Owner_Map;
+      R     : Region_Tag;
+      Dev   : Access_Rights;
+      Dev2  : Access_Rights)
+   with
+     Ghost,
+     Global => null,
+     Pre    =>
+       Frames_Owned (T, S, Base, Count, O, Dev)
+       and then not Dev.Links (R, S)
+       and then (for all D in Device_Id => not Frame_In (Device_Ppn (D), Base, Count))
+       and then Dev2.Dev = Dev.Dev
+       and then Dev2.Links = Dev.Links
+       and then (for all Q in Region_Tag => (if Q /= R then Dev2.Seal (Q) = Dev.Seal (Q))),
+     Post   => Frames_Owned (T, S, Base, Count, O, Dev2)
+   is
+      pragma Annotate (GNATprove, Unhide_Info, "Expression_Function_Body", Frames_Owned);
+   begin
+      null;
+   end Lemma_Seal_Change;
+
+   procedure Lemma_Seal_Others
+     (Tables : Space_Pool;
+      Base   : U64;
+      Count  : U64;
+      O      : Owner_Map;
+      R      : Region_Tag;
+      Dev    : Access_Rights;
+      Dev2   : Access_Rights)
+   with
+     Ghost,
+     Global => null,
+     Pre    =>
+       (for all X in Space_Id => Frames_Owned (Tables (X), X, Base, Count, O, Dev))
+       and then (for all X in Space_Id => not Dev.Links (R, X))
+       and then (for all D in Device_Id => not Frame_In (Device_Ppn (D), Base, Count))
+       and then Dev2.Dev = Dev.Dev
+       and then Dev2.Links = Dev.Links
+       and then (for all Q in Region_Tag => (if Q /= R then Dev2.Seal (Q) = Dev.Seal (Q))),
+     Post   =>
+       (for all X in Space_Id => Frames_Owned (Tables (X), X, Base, Count, O, Dev2))
+   is
+   begin
+      for X in Space_Id loop
+         Lemma_Seal_Change (Tables (X), X, Base, Count, O, R, Dev, Dev2);
+         pragma Loop_Invariant
+           (for all Y in Space_Id =>
+              (if Y <= X then Frames_Owned (Tables (Y), Y, Base, Count, O, Dev2)));
+      end loop;
+   end Lemma_Seal_Others;
 
    ---------------------------------------------------------------------------
 
@@ -846,6 +949,35 @@ is
       Lemma_Isolation (A, B, Va_A, Va_B);
    end Lemma_Private;
 
+   --  El mismo recorrido que Lemma_Walk_Owned, hasta la hoja y su Seal_Ok.
+   procedure Lemma_Sealed (S : Space_Id; Va : U64) is
+      T : constant Space_Tables := Pool (S);
+      I : constant Space_Info := Info (S);
+      Top : constant U64 := T (0) (Root_Index (Va));
+      Mid : Table_Slot;
+      Next : U64;
+      Leaf : Table_Slot;
+   begin
+      pragma Assert (Structure_Ok (T, I, Pool_Ppn, S, Kernel));
+      pragma Assert (Frames_Owned (T, S, Frame_Base, Frame_Count, Owner, Rights));
+      pragma Assert (Root_Index (Va) in 4 .. 255);
+
+      Lemma_Root_Entry (T, I, Pool_Ppn, S, Kernel, Root_Index (Va));
+      pragma Assert (Top /= 0);
+      Mid := Child_Slot (Top, S);
+      pragma Assert (Mid in Mid_Slot and then U64 (Mid) - 1 < U64 (I.Mid_Used));
+
+      Lemma_Mid_Entry (T, I, Pool_Ppn, S, Kernel, Mid, Mid_Index (Va));
+      Next := T (Mid) (Mid_Index (Va));
+      pragma Assert (Next /= 0);
+      Leaf := Child_Slot (Next, S);
+      pragma Assert (Leaf in Leaf_Slot and then U64 (Leaf) - 3 < U64 (I.Leaf_Used));
+
+      pragma Assert (T (Leaf) (Low_Index (Va)) = Walk (S, Va));
+      Lemma_Owned_Entry (T, S, Frame_Base, Frame_Count, Owner, Leaf, Low_Index (Va), Rights);
+      pragma Assert (Seal_Ok (Walk (S, Va), Frame_Base, Frame_Count, Owner, Rights));
+   end Lemma_Sealed;
+
    --  Antes de Init no hay espacios activos: nada depende de los valores que fija.
    procedure Lemma_Rebase
      (Tables   : Space_Pool;
@@ -886,7 +1018,7 @@ is
    --  El estado inicial cumple la invariante: todo está a cero.
    procedure Lemma_Initial_State with
      Ghost,
-     Global => (Input => (Pool, Info, Owner, Device_Owner, Attached, Kernel, Pool_Ppn, Frame_Base, Frame_Count)),
+     Global => (Input => (Pool, Info, Owner, Device_Owner, Attached, Sealed, Kernel, Pool_Ppn, Frame_Base, Frame_Count)),
      Pre    =>
        (for all X in Space_Id =>
           Is_Zero (Pool (X))
@@ -1152,6 +1284,8 @@ is
 
       Pool (S) (Leaf) (Index) := User_Leaf (Ppn, Perm);
       Lemma_Install_Structure (Old_T, Pool (S), Info (S), Pool_Ppn, S, Kernel, Leaf, Index);
+      pragma Assert (Owner (F) = S);
+      pragma Assert (Seal_Ok (Pool (S) (Leaf) (Index), Frame_Base, Frame_Count, Owner, Rights));
       Lemma_Install_Owned
         (Old_T, Pool (S), S, Frame_Base, Frame_Count, Owner, Leaf, Index, Ppn, Rights);
    end Install_Leaf;
@@ -1298,6 +1432,8 @@ is
       Pool (S) (Leaf) (Index) := User_Leaf (Device_Ppn (D), Read_Write);
       Lemma_Install_Structure (Old_T, Pool (S), Info (S), Pool_Ppn, S, Kernel, Leaf, Index);
       pragma Assert (Owned_Ppn (Device_Ppn (D), S, Frame_Base, Frame_Count, Owner, Rights));
+      pragma Assert (not Frame_In (Device_Ppn (D), Frame_Base, Frame_Count));
+      pragma Assert (Seal_Ok (Pool (S) (Leaf) (Index), Frame_Base, Frame_Count, Owner, Rights));
       Lemma_Install_Owned
         (Old_T, Pool (S), S, Frame_Base, Frame_Count, Owner, Leaf, Index, Device_Ppn (D), Rights);
    end Install_Device;
@@ -1480,7 +1616,8 @@ is
       pragma Assert (Lists_Ok);
    end Release_Region;
 
-   function Region_Create (Pages : U64) return U64 is
+   function Region_Create (Pages, Seal : U64) return U64 is
+      Old_R   : constant Access_Rights := Rights with Ghost;
       R       : Region_Tag := Region_Tag'First;
       Found   : Boolean := False;
       Address : Frame_Gate.U64;
@@ -1506,11 +1643,16 @@ is
       end if;
       pragma Assert (for all S in Space_Id => not Attached (R, S));
 
+      --  Nadie está unido a R: sellarla no cambia lo que vale para nadie.
+      Sealed (R) := Seal /= 0;
+      Lemma_Seal_Others (Pool, Frame_Base, Frame_Count, Owner, R, Old_R, Rights);
+
       for I in 1 .. Pages loop
          pragma Loop_Invariant (Invariant);
          pragma Loop_Invariant (Ready);
          pragma Loop_Invariant (U64 (Count_Of (R)) = I - 1);
          pragma Loop_Invariant (for all S in Space_Id => not Attached (R, S));
+         pragma Loop_Invariant (Sealed (R) = (Seal /= 0));
 
          Address := Frame_Gate.Alloc;
          Code := U64 (Address);
@@ -1596,7 +1738,8 @@ is
        and then Info (S).Active
        and then U64 (Leaf) - 3 < U64 (Info (S).Leaf_Used)
        and then Ppn < Max_Ppn
-       and then Owned_Ppn (Ppn, S, Frame_Base, Frame_Count, Owner, Rights),
+       and then Owned_Ppn (Ppn, S, Frame_Base, Frame_Count, Owner, Rights)
+       and then Seal_Ok (User_Leaf (Ppn, Perm), Frame_Base, Frame_Count, Owner, Rights),
      Post =>
        Invariant
        and then Info = Info'Old
@@ -1615,20 +1758,20 @@ is
         (Old_T, Pool (S), S, Frame_Base, Frame_Count, Owner, Leaf, Index, Ppn, Rights);
    end Install_Shared;
 
-   --  Bits de una hoja de usuario de lectura o de lectura y escritura.
+   --  Bits de escritura y ejecución de una hoja de usuario.
    procedure Lemma_Leaf_Flags (Ppn : U64; Perm : Permission) with
      Ghost,
      Global => null,
-     Pre    => Ppn < Max_Ppn and then Perm /= Read_Execute,
+     Pre    => Ppn < Max_Ppn,
      Post   =>
-       (User_Leaf (Ppn, Perm) and Flag_X) = 0
+       ((User_Leaf (Ppn, Perm) and Flag_X) /= 0) = (Perm = Read_Execute)
        and then ((User_Leaf (Ppn, Perm) and Flag_W) /= 0) = (Perm = Read_Write)
    is
    begin
       null;
    end Lemma_Leaf_Flags;
 
-   function Region_Map (Space, Region, Page, Va, Writable : U64) return U64 is
+   function Region_Map (Space, Region, Page, Va, Perm_Code : U64) return U64 is
       pragma Annotate (GNATprove, Unhide_Info, "Expression_Function_Body", Lists_Ok);
       S      : Space_Id;
       R      : Region_Tag;
@@ -1643,20 +1786,22 @@ is
         or else not Valid_Region (Region)
         or else not In_User_Window (Va)
         or else Va mod Page_Bytes /= 0
+        or else not Valid_Perm (Perm_Code)
       then
          return Status_Invalid;
       end if;
 
       S := Owner_Tag (Space);
       R := Tag_Of (Region);
+      Perm := To_Permission (Perm_Code);
       if not Info (S).Active
         or else not Attached (R, S)
         or else Page >= U64 (Count_Of (R))
+        --  Sellada: nunca escritura. Sin sellar: nunca ejecución.
+        or else (if Sealed (R) then Perm = Read_Write else Perm = Read_Execute)
       then
          return Status_Invalid;
       end if;
-
-      Perm := (if Writable /= 0 then Read_Write else Read_Only);
 
       Ensure_Mid (S, Root_Index (Va), Mid, Result);
       if Result /= Status_Ok then
@@ -1690,6 +1835,10 @@ is
       pragma Assert (Own_Table (Pool (S) (Mid) (Mid_Index (Va)), S));
       pragma Assert (Child_Slot (Pool (S) (Mid) (Mid_Index (Va)), S) = Leaf);
 
+      Lemma_User_Leaf (Ppn, Perm);
+      Lemma_Leaf_Flags (Ppn, Perm);
+      pragma Assert (Owner (Frame_Number (Ppn - Frame_Base)) = R);
+      pragma Assert (Seal_Ok (User_Leaf (Ppn, Perm), Frame_Base, Frame_Count, Owner, Rights));
       Install_Shared (S, Leaf, Low_Index (Va), Ppn, Perm);
       Lemma_User_Leaf (Ppn, Perm);
       Lemma_Leaf_Flags (Ppn, Perm);
@@ -1711,7 +1860,8 @@ is
          return 0;
       end if;
       R := Tag_Of (Region);
-      if not Attached (R, Owner_Tag (Space)) or else Page >= U64 (Count_Of (R)) then
+      --  Una región sellada no admite DMA: un dispositivo podría escribirla.
+      if not Attached (R, Owner_Tag (Space)) or else Page >= U64 (Count_Of (R)) or else Sealed (R) then
          return 0;
       end if;
 

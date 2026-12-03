@@ -1187,6 +1187,48 @@ fn measureSpawns() void {
     uart.print(" (5 x 64)\n");
 }
 
+/// Hito 42: lo mismo con el ELF de tests/elf_hello.rs (12720 bytes, tres
+/// segmentos y un .bss de varias páginas), ya en una región como si se
+/// hubiera leído de un archivo: comprobar la cabecera, cargar cada segmento
+/// y esperar a que salga.
+fn spawnElfOnce(mode: u64, rounds: u64) u64 {
+    const page: u64 = abi.FB_PAGE_SIZE;
+    const elf = @import("selftest_elf.zig").elfHello();
+    const pages = (elf.len + page - 1) / page;
+    const data = region.create(pages) orelse @panic("benchmark: sin region para el ELF");
+    var offset: u64 = 0;
+    while (offset < elf.len) : (offset += page) {
+        const frame: [*]u8 = @ptrFromInt(abi.fb_uspace_region_frame(data, offset / page));
+        const length = @min(elf.len - offset, page);
+        @memcpy(frame[0..length], elf[offset..][0..length]);
+    }
+    const launcher = process.spawnWithOn(0, .exec_check, mode | elf.len << 8 | rounds << 32, &.{
+        regionGrant(1, data, recv_right),
+        .{ .slot = 2, .kind = abi.FB_CAP_PROGRAM, .object = abi.FB_PROGRAM_ELF, .rights = send_right },
+        endpointGrant(3, 3, recv_right),
+    }) orelse @panic("no se pudo crear el lanzador de ELF de la medida");
+    thread.setParams(launcher, abi.FB_PRIO_NORMAL, abi.FB_SCHED_MAX_BUDGET);
+    const result = sleepUntilExit(launcher);
+    region.release(data);
+    if (result.kind != .exited or result.value == 0 or result.value >= 1 << 48) @panic("el lanzador de ELF de la medida termino mal");
+    return result.value;
+}
+
+fn measureElfSpawns() void {
+    const rounds: u64 = 64;
+    var runs: [x_repeats]u64 = undefined;
+    for (&runs) |*run_| run_.* = spawnElfOnce(2, rounds);
+    uart.print("lanzar un ELF de 12720 bytes desde una region y esperarlo: ");
+    printSpread(runs, rounds);
+    uart.print(" (5 x 64)\n");
+    // Hito 43: desde una imagen sellada, creada antes de medir: sin
+    // comprobar la cabecera ni copiar el código.
+    for (&runs) |*run_| run_.* = spawnElfOnce(3, rounds);
+    uart.print("lanzar el mismo ELF desde una imagen sellada y esperarlo: ");
+    printSpread(runs, rounds);
+    uart.print(" (5 x 64)\n");
+}
+
 pub fn runSmp(harts: u64) void {
     uart.print("benchmark con ");
     uart.printDecimal(harts);
@@ -1209,5 +1251,6 @@ pub fn runSmp(harts: u64) void {
     measureFs();
     measureDepartures();
     measureSpawns();
+    measureElfSpawns();
     thread.setParams(0, abi.FB_PRIO_NORMAL, abi.FB_SCHED_DEFAULT_BUDGET);
 }

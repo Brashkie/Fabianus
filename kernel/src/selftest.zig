@@ -164,8 +164,8 @@ extern fn memset(destination: [*]u8, value: c_int, length: usize) [*]u8;
 extern fn memcpy(destination: [*]u8, source: [*]const u8, length: usize) [*]u8;
 extern fn memmove(destination: [*]u8, source: [*]const u8, length: usize) [*]u8;
 
-var memory_test_area: [256]u8 align(8) = undefined;
-var memory_test_source: [96]u8 align(8) = undefined;
+var memory_test_area: [512]u8 align(8) = undefined;
+var memory_test_source: [336]u8 align(8) = undefined;
 
 fn expectRegion(start: usize, length: usize, expected_inside: fn (usize) u8) void {
     const outside: u8 = 0xee;
@@ -187,10 +187,11 @@ fn sourceByte(position: usize) u8 {
 }
 
 /// Todas las combinaciones de alineación y de longitud: memset hasta más de
-/// tres bloques de 64 bytes, memcpy hasta más de cinco palabras.
+/// dos bloques de 128 bytes y uno de 64, memcpy hasta más de cinco palabras y,
+/// a saltos, hasta más de cuatro bloques de 64 bytes (Hito 42).
 fn testMemoryRoutines() void {
     for (0..16) |start| {
-        for (0..200) |length| {
+        for (0..300) |length| {
             for (&memory_test_area) |*byte| {
                 const target: *volatile u8 = byte;
                 target.* = 0xee;
@@ -198,7 +199,8 @@ fn testMemoryRoutines() void {
             _ = memset(memory_test_area[start..].ptr, 0x5a, length);
             expectRegion(start, length, constantByte);
         }
-        for (0..48) |length| {
+        var length: usize = 0;
+        while (length < 300) : (length += if (length < 48) 1 else 7) {
             for (0..16) |offset| {
                 for (&memory_test_area) |*byte| {
                     const target: *volatile u8 = byte;

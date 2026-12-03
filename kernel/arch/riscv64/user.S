@@ -248,6 +248,39 @@ BEGIN fault_stack_guard
     SURVIVED
 END fault_stack_guard
 
+/*
+ * Pila bajo demanda (Hito 44). Primero el kernel lee una página que nadie
+ * ha tocado: un write que cruza del último byte del fondo de la pila a un
+ * salto de línea que el programa escribe en la página siguiente. El fondo
+ * debe leerse a cero. Luego cada página de la pila guarda su propia
+ * dirección, de arriba abajo, y al releerlas todas siguen ahí.
+ */
+BEGIN lazy_stack
+    li      a1, (FB_USER_STACK_TOP - FB_USER_STACK_PAGES * 4096 + 4095)
+    li      t0, 10
+    sb      t0, 1(a1)
+    li      a2, 2
+    li      a0, 0
+    SYS     FB_SYS_WRITE
+    li      t0, 2
+    bne     a0, t0, 3f
+    li      t1, (FB_USER_STACK_TOP - FB_USER_STACK_PAGES * 4096)
+    li      t3, 4096
+    li      t0, (FB_USER_STACK_TOP - 8)
+1:  sd      t0, 0(t0)
+    sub     t0, t0, t3
+    bgeu    t0, t1, 1b
+    li      t0, (FB_USER_STACK_TOP - 8)
+2:  ld      t2, 0(t0)
+    bne     t2, t0, 3f
+    sub     t0, t0, t3
+    bgeu    t0, t1, 2b
+    li      a0, 0
+    SYS     FB_SYS_EXIT
+3:  li      a0, 1
+    SYS     FB_SYS_EXIT
+END lazy_stack
+
 BEGIN fault_device
     li      t0, FB_UART0_BASE
     sb      t1, 0(t0)
@@ -655,6 +688,20 @@ END exit_arg
 BEGIN spawn_check
     .incbin "spawn_check.bin"
 END spawn_check
+
+/* Programas desde archivos (Hito 42): el lanzador de pruebas en Rust
+   (tests/exec_check.rs) y, como datos y no como programa de la tabla, el
+   ELF que escribe en un archivo y carga desde él (tests/elf_hello.rs). */
+BEGIN exec_check
+    .incbin "exec_check.bin"
+END exec_check
+
+    .balign 8
+    .global fb_elf_hello_start
+    .global fb_elf_hello_end
+fb_elf_hello_start:
+    .incbin "elf_hello.elf"
+fb_elf_hello_end:
 
 /* Sin capabilities: el dispositivo y sus interrupciones están fuera de alcance. */
 BEGIN device_denied
@@ -2189,6 +2236,6 @@ END bench_disk
     .balign 8
     .global fb_user_program_table
 fb_user_program_table:
-    .irp name, hello,registers,spin,isolated,zerocheck,deputy,fault_csr,fault_sret,fault_load_kernel,fault_store_kernel,fault_jump_kernel,fault_store_text,fault_exec_stack,fault_stack_guard,fault_device,bench_syscall,bench_yield,no_caps,cap_rights,console_server,console_client,ping,pong,granter,grantee,ipc_sender,ipc_fifo_receiver,ipc_blocked,bench_ping,bench_pong,uart_driver,device_denied,device_rights,device_touch,device_holder,device_thief,device_exec,uart_client,uart_stopper,uart_reader,uart_loop_client,uart_loop_finish,device_irq_taker,uart_loop_on,bench_write,bench_driver_client,bench_loop_writer,bench_loop_reader,call_client,call_server,call_server_dies,call_expect_peer,send_expect_peer,call_checks,call_server_lost,call_long,call_server_pair,call_once,sched_set,sched_lower,defer_server,go_sender,reply_to_other,defer_then_die,defer_three,defer_then_serve,defer_wait,uart_call_reader,bench_call_read,bench_defer_reader,bench_defer_writer,latency_probe,call_forwarder,sleep_forever,signal_taker,bench_call,bench_serve,bench_xcall,bench_xserve,call_server_spin,shm_writer,shm_reader,shm_store,shm_map_status,shm_map_twice,shm_giver,shm_taker,bench_shm_produce,bench_shm_consume,bench_copy_produce,bench_copy_consume,bench_shm_map,disk_driver,disk_check,dma_status,bench_disk,fs_server,fs_check,fs_crash,exit_arg,spawn_check
+    .irp name, hello,registers,spin,isolated,zerocheck,deputy,fault_csr,fault_sret,fault_load_kernel,fault_store_kernel,fault_jump_kernel,fault_store_text,fault_exec_stack,fault_stack_guard,fault_device,bench_syscall,bench_yield,no_caps,cap_rights,console_server,console_client,ping,pong,granter,grantee,ipc_sender,ipc_fifo_receiver,ipc_blocked,bench_ping,bench_pong,uart_driver,device_denied,device_rights,device_touch,device_holder,device_thief,device_exec,uart_client,uart_stopper,uart_reader,uart_loop_client,uart_loop_finish,device_irq_taker,uart_loop_on,bench_write,bench_driver_client,bench_loop_writer,bench_loop_reader,call_client,call_server,call_server_dies,call_expect_peer,send_expect_peer,call_checks,call_server_lost,call_long,call_server_pair,call_once,sched_set,sched_lower,defer_server,go_sender,reply_to_other,defer_then_die,defer_three,defer_then_serve,defer_wait,uart_call_reader,bench_call_read,bench_defer_reader,bench_defer_writer,latency_probe,call_forwarder,sleep_forever,signal_taker,bench_call,bench_serve,bench_xcall,bench_xserve,call_server_spin,shm_writer,shm_reader,shm_store,shm_map_status,shm_map_twice,shm_giver,shm_taker,bench_shm_produce,bench_shm_consume,bench_copy_produce,bench_copy_consume,bench_shm_map,disk_driver,disk_check,dma_status,bench_disk,fs_server,fs_check,fs_crash,exit_arg,spawn_check,exec_check,lazy_stack
     .quad   \name\()_start, \name\()_end
     .endr

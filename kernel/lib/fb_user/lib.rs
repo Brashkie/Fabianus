@@ -158,3 +158,46 @@ pub fn proc_status(cap: u64) -> (u64, u64, u64) {
 pub fn proc_kill(cap: u64) -> u64 {
     syscall3(FB_SYS_PROC_KILL, cap, 0, 0)
 }
+
+/// Crea un proceso con el programa ELF de `length` bytes que está al
+/// principio de la región `region` (Hito 42). `loader` es la capability
+/// Program del cargador y `request` la petición de FB_SYS_SPAWN.
+pub fn spawn_elf(loader: u64, request: &[u64], argument: u64, region: u64, length: u64) -> u64 {
+    let result: u64;
+    unsafe {
+        asm!(
+            "ecall",
+            in("a7") FB_SYS_SPAWN_ELF,
+            inlateout("a0") loader => result,
+            in("a1") request.as_ptr() as u64,
+            in("a2") argument,
+            in("a3") region,
+            in("a4") length,
+            options(nostack),
+        );
+    }
+    result
+}
+
+/// Comprueba el ELF de `length` bytes de la región `region` y lo guarda en
+/// una imagen sellada, que llega al hueco `slot` (Hito 43).
+pub fn image_create(loader: u64, region: u64, length: u64, slot: u64) -> u64 {
+    let result: u64;
+    unsafe {
+        asm!(
+            "ecall",
+            in("a7") FB_SYS_IMAGE_CREATE,
+            inlateout("a0") loader => result,
+            in("a1") region,
+            in("a2") length,
+            in("a3") slot,
+            options(nostack),
+        );
+    }
+    result
+}
+
+/// Crea un proceso desde una imagen sellada: comparte su código.
+pub fn spawn_image(image: u64, request: &[u64], argument: u64) -> u64 {
+    syscall3(FB_SYS_SPAWN_IMAGE, image, request.as_ptr() as u64, argument)
+}

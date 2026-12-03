@@ -23,7 +23,7 @@ All kernel code is original. Linux is used only as a point of comparison.
 
 ## Status
 
-Milestone 41 of an ongoing series. The kernel runs on QEMU `virt`
+Milestone 44 of an ongoing series. The kernel runs on QEMU `virt`
 (rv64imac), up to 4 harts, without any firmware (`-bios none`).
 
 - **Memory:** physical frame allocator proven in SPARK, Sv39 paging, PMP.
@@ -34,6 +34,27 @@ Milestone 41 of an ongoing series. The kernel runs on QEMU `virt`
   them part of its own capabilities, learn how they ended and kill them; a
   dead child stays as a zombie until nobody names it, as in Linux until
   `waitpid`.
+- **Programs from files:** a process can read an ELF executable from the
+  file system and launch it, like `execve`, if it holds the loader
+  capability. The kernel copies the headers before looking at them and
+  loads only what a SPARK checker accepts, proved to keep every segment
+  inside the image window, never overlapping another, never writable and
+  executable at once, with its bytes inside the file and the entry point in
+  code. Programs can have writable globals (`.data`, `.bss`).
+- **Shared program code:** a checked ELF can be kept in a sealed image, a
+  region the kernel fills once and nobody can write again. Every process
+  launched from it maps the same code and constant pages, and copies only
+  its data. Proved in SPARK: no address space can write a sealed page, only
+  sealed pages of a region can be executable, and no device can reach them
+  by DMA. Holding an image capability lets a process launch that program,
+  and nothing else.
+- **Demand paging:** the stack (16 pages) and the `.bss` pages of a process
+  are reserved, not mapped, and each page arrives cleared to zero on its
+  first access, from the program or from a system call that reads it. A
+  process pays only for the pages it touches. A SPARK unit decides which
+  faulting addresses get a page, proved to answer exactly for the reserves
+  of that space, which are aligned, inside the user window and never
+  overlap.
 - **Shared memory:** regions that several processes can map, read-only or
   read-write. Isolation is proved in SPARK: two address spaces only reach
   the same frame if it belongs to a region both have joined.
@@ -105,10 +126,10 @@ Milestone 41 of an ongoing series. The kernel runs on QEMU `virt`
 
 ## Verification
 
-- **Proofs:** GNATprove proves 3088 checks over the whole SPARK code base,
+- **Proofs:** GNATprove proves 3286 checks over the whole SPARK code base,
   with nothing left unproved. The proof runs before every build, and a
   failure stops it.
-- **Self-tests:** 154 tests run on every boot, with 1 and with 4 harts, in
+- **Self-tests:** 161 tests run on every boot, with 1 and with 4 harts, in
   Debug and in optimized builds, and under stress with several QEMU
   instances at once.
 - **Mutation testing:** every milestone breaks its own code and
@@ -140,8 +161,10 @@ are the median of 5 runs, measured at milestone 33 against Linux 6.12 with
 | Open and close, path of one name (milestone 39) | 6667 (`LOOKUP` + `CLOSE`) | 7873 (`open` + `close`) |
 | Open and close, path of 4 names (milestone 39) | 8503 (`LOOKUP` + `CLOSE`) | 8804 (`open` + `close`) |
 | Use a handle without the disk (milestone 39) | 2785 (`STAT`) | 1661 (`fstat`) |
-| A process with 16 handles exits, until the other side knows (milestone 40) | 10570 | 79409 (`_exit` until `waitpid`) |
-| Create a child that exits at once and wait for it (milestone 41) | 15935 | 884435 (`fork` + `execve` + `waitpid`), 238798 (`posix_spawn`) |
+| A process with 16 handles exits, until the other side knows (milestone 40) | 9970 | 79409 (`_exit` until `waitpid`) |
+| Create a child that exits at once and wait for it (milestone 41) | 10943 | 884435 (`fork` + `execve` + `waitpid`), 238798 (`posix_spawn`) |
+| Launch a 12720-byte static ELF already read from a file, and wait for it (milestone 42) | 18239 | 238798 (`posix_spawn` of a static ELF in the page cache) |
+| Launch the same ELF from a sealed image, and wait for it (milestone 43) | 14056 | 238798 (`posix_spawn`) |
 
 Fabianus moves bulk data through shared regions; its IPC carries 32 bytes
 per message and has no bulk copy, which is why copying is slow.
@@ -166,10 +189,18 @@ file with copy on write (milestone 36) costs about 14,200 instructions.
 When a process exits, the Linux figure is dominated by tearing down a
 forked process (16 open descriptors made no visible difference), while a
 Fabianus process is much smaller; in Fabianus, 16 open handles add about
-860 ns to the exit (9709 ns with none). Creating a process costs Fabianus
+870 ns to the exit (9100 ns with none). Creating a process costs Fabianus
 one system call that maps a small image and copies capabilities; Linux
 duplicates the parent (`fork`) or not (`posix_spawn`), and then `execve`
-loads an ELF file and sets up a full process.
+loads an ELF file and sets up a full process. Launching an ELF costs
+Fabianus about 7,300 ns more than a built-in image: checking the headers,
+and the code, constant and data pages to map and fill. From a sealed image
+it costs about 3,100 ns more than a built-in image: the code and constants
+are mapped, not copied, and only the data page is copied. Since milestone
+44 the stack and `.bss` arrive on first access, so a child that exits at
+once clears only the pages it touches. Rows from milestone 40 on were
+measured again at milestone 42, after unrolling the kernel's `memcpy` and
+`memset`, and the last four at milestone 44.
 
 These are emulator measurements, not real hardware.
 
@@ -178,7 +209,7 @@ These are emulator measurements, not real hardware.
 | Language | Role |
 |---|---|
 | Zig | Kernel core |
-| Ada/SPARK | Formally verified components (scheduler, IPC, capabilities, memory, inheritance, file system format, file handles) |
+| Ada/SPARK | Formally verified components (scheduler, IPC, capabilities, memory, inheritance, file system format, file handles, ELF loading) |
 | Assembly | Boot, traps, context switch |
 | Rust | UART and disk drivers, file system server (user processes) |
 | C | Common ABI header and Linux comparison programs |
@@ -196,7 +227,8 @@ kernel/
   drivers/disk/   virtio-blk disk driver (Rust)
   servers/fs/     file system server (Rust, with the SPARK core linked in)
   lib/fb_user/    system calls for user programs in Rust
-  tests/          test programs in Rust (file system checks, power cuts)
+  tests/          test programs in Rust (file system checks, power cuts,
+                  launching processes, a program loaded from a file)
   tools/          ABI generator, test disk generator (mkdisk) and Linux
                   comparison tools
 CHANGELOG.md      milestone-by-milestone record

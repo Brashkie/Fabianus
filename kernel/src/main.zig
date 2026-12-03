@@ -25,6 +25,8 @@ const selftest_shared = @import("selftest_shared.zig");
 const selftest_disk = @import("selftest_disk.zig");
 const selftest_fs = @import("selftest_fs.zig");
 const selftest_spawn = @import("selftest_spawn.zig");
+const selftest_elf = @import("selftest_elf.zig");
+const selftest_demand = @import("selftest_demand.zig");
 const thread = @import("thread.zig");
 const trap = @import("trap.zig");
 const uart = @import("uart.zig");
@@ -97,6 +99,7 @@ export fn fb_kmain(hart_id: u64, boot_flags: u64) callconv(.c) noreturn {
     selftest.run();
     selftest_smp.run(harts);
     selftest_threads.run();
+    selftest_demand.run();
     selftest_user.run();
     selftest_ipc.run();
     selftest_sched.run();
@@ -104,6 +107,7 @@ export fn fb_kmain(hart_id: u64, boot_flags: u64) callconv(.c) noreturn {
     selftest_call.run();
     selftest_driver.run();
     selftest_spawn.run();
+    selftest_elf.run();
     selftest_shared.run(harts);
     selftest_disk.run(harts);
     selftest_fs.run(harts);

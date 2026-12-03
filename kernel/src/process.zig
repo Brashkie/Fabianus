@@ -8,6 +8,21 @@
 //! hijo o lo mata. Un hijo muerto queda como zombi (su resultado, ya sin
 //! memoria) mientras alguna capability Process lo nombre, como en Linux
 //! hasta waitpid.
+//!
+//! Hito 42: el programa puede venir de un archivo. El padre lo deja en una
+//! región y el kernel lo carga si SPARK (Elf_Check) lo acepta, con la
+//! cabecera copiada antes de mirarla: cada segmento en su ventana, sin
+//! pisarse y nunca escribible y ejecutable a la vez.
+//!
+//! Hito 43: un ELF comprobado puede guardarse en una imagen sellada, una
+//! región que nadie puede escribir. Los procesos lanzados desde ella
+//! comparten sus páginas de código y de constantes, y solo copian sus datos.
+//!
+//! Hito 44: páginas bajo demanda. La pila (16 páginas) y las páginas de
+//! `.bss` sin bytes del archivo no se mapean al crear el proceso: se
+//! reservan (Demand_Map, en SPARK) y cada una recibe un marco a cero en su
+//! primer acceso, desde el programa (un fallo de página) o desde el kernel
+//! (copyFromUser). Un proceso solo paga las páginas que usa.
 
 const abi = @import("abi.zig").c;
 const device = @import("device.zig");
@@ -130,6 +145,8 @@ pub const Program = enum(usize) {
     fs_crash,
     exit_arg,
     spawn_check,
+    exec_check,
+    lazy_stack,
 };
 
 /// Capability que el kernel concede a un proceso al crearlo, con su marca
@@ -187,12 +204,249 @@ fn loadImage(space: u64, image: []const u8) bool {
         const length = @min(image.len - offset, page_size);
         @memcpy(page[0..length], image[offset..][0..length]);
     }
+    return reserveStack(space);
+}
 
-    var index: u64 = 1;
-    while (index <= user_stack_pages) : (index += 1) {
-        _ = mapZeroed(space, user_stack_top - index * page_size, abi.FB_PERM_READ_WRITE) orelse return false;
+/// Un programa ELF ya comprobado (Elf_Check): sus segmentos, la entrada y
+/// la región de donde salen sus bytes.
+pub const ElfImage = struct {
+    region: u64,
+    segments: [abi.FB_ELF_MAX_SEGMENTS]abi.fb_elf_segment,
+    count: u64,
+    start: u64,
+};
+
+/// Escribe la página `va` de un segmento en `frame`: los bytes del archivo
+/// que le tocan (de la región `region`) y el resto a cero. Elf_Check
+/// demuestra que los segmentos no comparten páginas, caen en la ventana de
+/// la imagen y sus bytes están en el archivo, y que vaddr y offset empiezan
+/// en el mismo punto de su página: los bytes de una página de memoria salen
+/// de una sola página de la región.
+///
+/// Cada byte de la página se escribe una sola vez: los del archivo se
+/// copian y solo el resto se pone a cero. Entre los dos cubren la página
+/// entera, así que nada de su dueño anterior queda en ella.
+inline fn fillPage(frame: [*]u8, va: u64, segment: abi.fb_elf_segment, region: u64) void {
+    // Los bytes del archivo en esta página: [low, high).
+    const low = @max(va, segment.vaddr);
+    const high = @max(low, @min(va + page_size, segment.vaddr + segment.filesz));
+    @memset(frame[0 .. low - va], 0);
+    @memset(frame[high - va .. page_size], 0);
+    if (low == high) return;
+    const offset = segment.offset + (low - segment.vaddr);
+    const source = abi.fb_uspace_region_frame(region, offset / page_size);
+    if (source == 0) @panic("un segmento ELF fuera de su region");
+    const bytes: [*]const u8 = @ptrFromInt(source);
+    @memcpy(frame[low - va .. high - va], bytes[offset % page_size ..][0 .. high - low]);
+}
+
+/// Carga cada página de cada segmento en páginas propias del espacio,
+/// salvo las de datos sin bytes del archivo, que se reservan.
+fn loadElf(space: u64, image: *const ElfImage) bool {
+    for (image.segments[0..image.count]) |segment| {
+        var page = segment.vaddr / page_size;
+        const end = page + storedPages(segment);
+        if (!reserve(space, end * page_size, (page + pagesIn(segment)) * page_size)) return false;
+        while (page < end) : (page += 1) {
+            const physical = abi.fb_uspace_map(space, page * page_size, segment.perm);
+            if (physical < page_size) return false;
+            fillPage(@ptrFromInt(physical), page * page_size, segment, image.region);
+        }
     }
-    return true;
+    return reserveStack(space);
+}
+
+// ---------------------------------------------------------------------------
+// Imágenes selladas (Hito 43).
+
+/// Un programa ya comprobado y cargado en una región sellada. Las páginas
+/// de cada segmento van seguidas en la región, desde `first`: todas, si el
+/// segmento no es escribible; si lo es, solo las que tienen bytes del
+/// archivo (`stored`), porque las demás empiezan a cero.
+const SealedImage = struct {
+    segments: [abi.FB_ELF_MAX_SEGMENTS]abi.fb_elf_segment = undefined,
+    first: [abi.FB_ELF_MAX_SEGMENTS]u64 = undefined,
+    stored: [abi.FB_ELF_MAX_SEGMENTS]u64 = undefined,
+    count: u64 = 0,
+    start: u64 = 0,
+};
+
+/// La imagen de cada región sellada (válida si region.isSealed).
+var images = [_]SealedImage{.{}} ** (abi.FB_USPACE_MAX_REGIONS + 1);
+
+fn pagesIn(segment: abi.fb_elf_segment) u64 {
+    return (segment.vaddr + segment.memsz - 1) / page_size - segment.vaddr / page_size + 1;
+}
+
+/// Páginas de un segmento que guarda la imagen.
+fn storedPages(segment: abi.fb_elf_segment) u64 {
+    if (segment.perm != abi.FB_PERM_READ_WRITE) return pagesIn(segment);
+    if (segment.filesz == 0) return 0;
+    return (segment.vaddr + segment.filesz - 1) / page_size - segment.vaddr / page_size + 1;
+}
+
+/// FB_SYS_IMAGE_CREATE: comprueba el ELF, lo carga en una región sellada y
+/// da al llamador una capability de ella en `slot`. Con el cerrojo global.
+pub fn createImage(parent: u64, loader: u64, region_cap: u64, length: u64, slot: u64) u64 {
+    if (slot >= abi.FB_CAP_SLOTS or abi.fb_cap_held(parent, slot) != 0) return abi.FB_ERR_INVALID;
+    switch (resolve(parent, .{ .elf = .{ .loader = loader, .region = region_cap, .length = length } })) {
+        .image => {},
+        .failed => |status| return status,
+    }
+    const region = switch (sealLocked(&elf_image)) {
+        .region => |region| region,
+        .failed => |status| return status,
+    };
+    const rights = abi.FB_RIGHT_RECV | abi.FB_RIGHT_GRANT;
+    if (abi.fb_cap_grant(parent, slot, abi.FB_CAP_REGION, @import("region.zig").object(region), rights) != abi.FB_CAP_OK) {
+        @panic("no se pudo dar la capability de la imagen");
+    }
+    @import("region.zig").releaseLocked(region);
+    return 0;
+}
+
+/// Carga un ELF ya comprobado en una región sellada nueva, que el kernel
+/// retiene. Con el cerrojo global.
+fn sealLocked(source: *const ElfImage) union(enum) { region: u64, failed: u64 } {
+    var image: SealedImage = .{ .count = source.count, .start = source.start };
+    var total: u64 = 0;
+    for (source.segments[0..source.count], 0..) |segment, index| {
+        image.segments[index] = segment;
+        image.first[index] = total;
+        image.stored[index] = storedPages(segment);
+        total += image.stored[index];
+    }
+    if (total == 0 or total > abi.FB_IMAGE_MAX_PAGES) return .{ .failed = abi.FB_ERR_INVALID };
+
+    // Quizá queda alguna región que ya nadie alcanza (borrar una capability
+    // no las libera: crear una imagen es raro, y aquí se mira).
+    @import("region.zig").reclaimLocked();
+    const region = @import("region.zig").createSealedLocked(total) orelse return .{ .failed = abi.FB_ERR_BUSY };
+    for (image.segments[0..image.count], 0..) |segment, index| {
+        var page: u64 = 0;
+        while (page < image.stored[index]) : (page += 1) {
+            const physical = abi.fb_uspace_region_frame(region, image.first[index] + page);
+            if (physical == 0) @panic("una imagen sin su pagina");
+            fillPage(@ptrFromInt(physical), (segment.vaddr / page_size + page) * page_size, segment, source.region);
+        }
+    }
+    images[region] = image;
+    return .{ .region = region };
+}
+
+/// Para las pruebas: la región sellada de un ELF ya comprobado (retenida
+/// por el kernel hasta region.release), o null.
+pub fn sealForTest(source: *const ElfImage) ?u64 {
+    const saved = riscv.disableInterruptsSaving();
+    defer riscv.restoreInterrupts(saved);
+    kernel_lock.enter();
+    defer kernel_lock.leave();
+    return switch (sealLocked(source)) {
+        .region => |region| region,
+        .failed => null,
+    };
+}
+
+/// Para las pruebas: un espacio cargado desde una imagen, sin hilo.
+pub fn loadSealedForTest(region: u64) ?u64 {
+    const saved = riscv.disableInterruptsSaving();
+    defer riscv.restoreInterrupts(saved);
+    kernel_lock.enter();
+    defer kernel_lock.leave();
+    const space = abi.fb_uspace_create();
+    if (space == 0) return null;
+    if (!loadSealed(space, region)) {
+        destroySpace(space);
+        return null;
+    }
+    return space;
+}
+
+/// Mapea en el espacio las páginas de la imagen: las de código y
+/// constantes, las de la región (compartidas); las de datos con bytes del
+/// archivo, propias y copiadas de ella. Las demás se reservan.
+fn loadSealed(space: u64, region: u64) bool {
+    const image = &images[region];
+    if (abi.fb_uspace_region_attach(space, region) != abi.FB_USPACE_OK) return false;
+    for (image.segments[0..image.count], 0..) |segment, index| {
+        const base = segment.vaddr / page_size;
+        if (!reserve(space, (base + image.stored[index]) * page_size, (base + pagesIn(segment)) * page_size)) return false;
+        var page: u64 = 0;
+        while (page < image.stored[index]) : (page += 1) {
+            const va = (base + page) * page_size;
+            if (segment.perm != abi.FB_PERM_READ_WRITE) {
+                if (abi.fb_uspace_region_map(space, region, image.first[index] + page, va, segment.perm) != abi.FB_USPACE_OK) return false;
+                continue;
+            }
+            const physical = abi.fb_uspace_map(space, va, abi.FB_PERM_READ_WRITE);
+            if (physical < page_size) return false;
+            const frame: [*]u8 = @ptrFromInt(physical);
+            const source: [*]const u8 = @ptrFromInt(abi.fb_uspace_region_frame(region, image.first[index] + page));
+            @memcpy(frame[0..page_size], source[0..page_size]);
+        }
+    }
+    return reserveStack(space);
+}
+
+/// Para las pruebas: un espacio con el ELF ya comprobado cargado, sin hilo.
+pub fn loadElfForTest(image: *const ElfImage) ?u64 {
+    const saved = riscv.disableInterruptsSaving();
+    defer riscv.restoreInterrupts(saved);
+    kernel_lock.enter();
+    defer kernel_lock.leave();
+    const space = abi.fb_uspace_create();
+    if (space == 0) return null;
+    if (!loadElf(space, image)) {
+        destroySpace(space);
+        return null;
+    }
+    return space;
+}
+
+pub fn destroyForTest(space: u64) void {
+    const saved = riscv.disableInterruptsSaving();
+    defer riscv.restoreInterrupts(saved);
+    kernel_lock.enter();
+    defer kernel_lock.leave();
+    destroySpace(space);
+}
+
+/// Páginas a cero que un espacio recibe en su primer acceso (Hito 44): la
+/// pila y las páginas de `.bss` sin bytes del archivo. Las reservas las
+/// guarda y las mira SPARK (Demand_Map).
+fn reserve(space: u64, low: u64, high: u64) bool {
+    if (low == high) return true;
+    return abi.fb_demand_add(space, low, high) == abi.FB_DEMAND_OK;
+}
+
+fn reserveStack(space: u64) bool {
+    return reserve(space, user_stack_top - user_stack_pages * page_size, user_stack_top);
+}
+
+/// Un fallo de lectura o escritura en una página reservada y aún sin mapear:
+/// se le da un marco a cero, solo de lectura y escritura, y el programa
+/// repite la instrucción. Con el cerrojo global. Falso si la dirección no
+/// es de una reserva o no hay marco: entonces el proceso muere por el fallo.
+pub fn demandPage(space: u64, va: u64) bool {
+    if (abi.fb_demand_find(space, va) != 1) return false;
+    return mapZeroed(space, va & ~(page_size - 1), abi.FB_PERM_READ_WRITE) != null;
+}
+
+/// Para las pruebas: si `va` está en una reserva del espacio.
+pub fn reservedForTest(space: u64, va: u64) bool {
+    return abi.fb_demand_find(space, va) == 1;
+}
+
+/// Para las pruebas: la página reservada de `va` existe al volver, la haya
+/// tocado ya el proceso o no.
+pub fn touchForTest(space: u64, va: u64) void {
+    const saved = riscv.disableInterruptsSaving();
+    defer riscv.restoreInterrupts(saved);
+    kernel_lock.enter();
+    defer kernel_lock.leave();
+    if (abi.fb_uspace_translate(space, va, abi.FB_ACCESS_READ) == 0 and !demandPage(space, va)) {
+        @panic("una pagina reservada no se pudo mapear");
+    }
 }
 
 /// Vacía un hueco (Cap_Core.Delete_Noting). Si con él murió la última
@@ -222,12 +476,25 @@ fn destroySpace(space: u64) void {
     device.release(space);
     clearCaps(space);
     if (abi.fb_uspace_destroy(space) != abi.FB_USPACE_OK) @panic("no se pudo destruir el espacio");
+    // Un número de espacio libre no tiene reservas: el siguiente empieza sin ellas.
+    abi.fb_demand_clear(space);
     // Quizá era el último que alcanzaba alguna región compartida.
     @import("region.zig").reclaim();
 }
 
-fn userMain(argument: u64) callconv(.c) void {
-    abi.fb_enter_user(user_base, user_stack_top, argument);
+/// Cómo arranca el proceso de cada espacio: su argumento y dónde empieza
+/// (user_base, o la entrada de su ELF). Se escribe antes de crear el hilo,
+/// que solo recibe el número del espacio: puede empezar en otro hart antes
+/// de que spawnOn vuelva.
+const Launch = struct { argument: u64 = 0, start: u64 = user_base };
+var launches = [_]Launch{.{}} ** (abi.FB_USPACE_MAX + 1);
+
+fn userMain(space: u64) callconv(.c) void {
+    const launch = launches[space];
+    // El kernel acaba de escribir el código del programa: este hart no debe
+    // ejecutar lo que tuviera en su caché de instrucciones.
+    asm volatile ("fence.i" ::: "memory");
+    abi.fb_enter_user(launch.start, user_stack_top, launch.argument);
 }
 
 /// Crea un proceso listo. Devuelve el hilo, o null si falta algún recurso.
@@ -251,7 +518,7 @@ pub fn spawnWithOn(target: u64, program: Program, argument: u64, grants: []const
             @panic("concesion de capability invalida");
         }
     }
-    return startIn(target, space, argument);
+    return startIn(target, space, argument, user_base);
 }
 
 /// Un espacio nuevo con la imagen del programa, aún sin capabilities.
@@ -269,9 +536,10 @@ fn createSpace(program: Program) ?u64 {
 }
 
 /// El hilo que ejecuta el espacio. Si no hay hilo, el espacio se destruye.
-fn startIn(target: u64, space: u64, argument: u64) ?u64 {
+fn startIn(target: u64, space: u64, argument: u64, start: u64) ?u64 {
     const satp = paging.satpFor(abi.fb_uspace_root(space));
-    const id = thread.spawnOn(target, userMain, argument, .off, satp) orelse {
+    launches[space] = .{ .argument = argument, .start = start };
+    const id = thread.spawnOn(target, userMain, space, .off, satp) orelse {
         destroySpace(space);
         return null;
     };
@@ -406,17 +674,112 @@ fn freeRecord() ?u64 {
 /// FB_SYS_SPAWN, con la petición ya copiada. O todo o nada: antes de crear
 /// nada se comprueba todo lo que puede fallar, salvo la falta de memoria o
 /// de hilos, y entonces se deshace.
+/// De dónde sale el programa del hijo.
+pub const Source = union(enum) {
+    /// FB_SYS_SPAWN: el hueco de una capability Program.
+    program: u64,
+    /// FB_SYS_SPAWN_ELF: el cargador, la región con el archivo y su longitud.
+    elf: struct { loader: u64, region: u64, length: u64 },
+    /// FB_SYS_SPAWN_IMAGE: el hueco de una imagen sellada (Hito 43).
+    image: u64,
+};
+
+/// Un programa de la tabla, o el ELF que acaba de aceptar resolve (en
+/// elf_image: no viaja por valor).
+const Image = union(enum) {
+    program: Program,
+    elf,
+    /// La región sellada de la imagen.
+    sealed: u64,
+};
+
+/// La primera página del ELF, copiada antes de comprobarla: nadie puede
+/// cambiarla mientras tanto. Solo se usa con el cerrojo global. Alineada como
+/// las páginas de la región, para que la copia vaya por palabras y no byte a
+/// byte (4 KiB: unas 3400 instrucciones menos por lanzamiento).
+var elf_header: [abi.FB_ELF_HEADER_BYTES]u8 align(8) = undefined;
+/// El último ELF comprobado, con el cerrojo global: el de la llamada en curso.
+var elf_image: ElfImage = undefined;
+
+/// Resuelve el programa del hijo, o devuelve el error de FB_SYS_SPAWN*.
+fn resolve(parent: u64, source: Source) union(enum) { image: Image, failed: u64 } {
+    switch (source) {
+        .program => |cap| {
+            const object = abi.fb_cap_check(parent, cap, abi.FB_CAP_PROGRAM, abi.FB_RIGHT_SEND);
+            if (object == abi.FB_CAP_NO_OBJECT) return .{ .failed = abi.FB_ERR_CAP };
+            if (object >= abi.FB_PROGRAMS) return .{ .failed = abi.FB_ERR_INVALID };
+            const program = launchable[object] orelse return .{ .failed = abi.FB_ERR_INVALID };
+            return .{ .image = .{ .program = program } };
+        },
+        .elf => |elf| {
+            const loader = abi.fb_cap_check(parent, elf.loader, abi.FB_CAP_PROGRAM, abi.FB_RIGHT_SEND);
+            if (loader != abi.FB_PROGRAM_ELF) return .{ .failed = abi.FB_ERR_CAP };
+            const object = abi.fb_cap_check(parent, elf.region, abi.FB_CAP_REGION, abi.FB_RIGHT_RECV);
+            if (object == abi.FB_CAP_NO_OBJECT) return .{ .failed = abi.FB_ERR_CAP };
+            const region = object + 1;
+            if (elf.length > @import("region.zig").pagesOf(region) * page_size) return .{ .failed = abi.FB_ERR_INVALID };
+
+            // Lo que pase de la longitud, a cero: Elf_Check no debe ver bytes
+            // que no son del archivo.
+            const first = @min(elf.length, elf_header.len);
+            if (first != 0) {
+                const bytes: [*]const u8 = @ptrFromInt(abi.fb_uspace_region_frame(region, 0));
+                @memcpy(elf_header[0..first], bytes[0..first]);
+            }
+            @memset(elf_header[first..], 0);
+            var status: u64 = abi.FB_ELF_INVALID;
+            elf_image.region = region;
+            abi.fb_elf_check(&elf_header, elf.length, &elf_image.segments, &elf_image.count, &elf_image.start, &status);
+            if (status != abi.FB_ELF_OK) return .{ .failed = abi.FB_ERR_INVALID };
+            return .{ .image = .elf };
+        },
+        .image => |cap| {
+            const object = abi.fb_cap_check(parent, cap, abi.FB_CAP_REGION, abi.FB_RIGHT_RECV);
+            if (object == abi.FB_CAP_NO_OBJECT) return .{ .failed = abi.FB_ERR_CAP };
+            const region = object + 1;
+            if (!@import("region.zig").isSealed(region)) return .{ .failed = abi.FB_ERR_INVALID };
+            return .{ .image = .{ .sealed = region } };
+        },
+    }
+}
+
+/// Un espacio nuevo con la imagen del programa o del ELF, aún sin capabilities.
+fn createSpaceFor(image: *const Image) ?u64 {
+    switch (image.*) {
+        .program => |program| return createSpace(program),
+        .elf => {
+            const space = abi.fb_uspace_create();
+            if (space == 0) return null;
+            if (!loadElf(space, &elf_image)) {
+                destroySpace(space);
+                return null;
+            }
+            return space;
+        },
+        .sealed => |region| {
+            const space = abi.fb_uspace_create();
+            if (space == 0) return null;
+            if (!loadSealed(space, region)) {
+                destroySpace(space);
+                return null;
+            }
+            return space;
+        },
+    }
+}
+
 pub fn spawnChild(
     parent: u64,
-    program_cap: u64,
+    source: Source,
     proc_slot: u64,
     notify_slot: u64,
     entries: []const SpawnEntry,
     argument: u64,
 ) u64 {
-    const object = abi.fb_cap_check(parent, program_cap, abi.FB_CAP_PROGRAM, abi.FB_RIGHT_SEND);
-    if (object == abi.FB_CAP_NO_OBJECT) return abi.FB_ERR_CAP;
-    const program = launchable[object] orelse return abi.FB_ERR_INVALID;
+    const image = switch (resolve(parent, source)) {
+        .image => |image| image,
+        .failed => |status| return status,
+    };
     if (proc_slot >= abi.FB_CAP_SLOTS or abi.fb_cap_held(parent, proc_slot) != 0) return abi.FB_ERR_INVALID;
 
     var notify = no_endpoint;
@@ -435,7 +798,7 @@ pub fn spawnChild(
     }
 
     const record = freeRecord() orelse return abi.FB_ERR_BUSY;
-    const space = createSpace(program) orelse return abi.FB_ERR_BUSY;
+    const space = createSpaceFor(&image) orelse return abi.FB_ERR_BUSY;
 
     // Primero las copias: deshacerlas no avisa a nadie, porque el padre
     // conserva cada marca.
@@ -464,7 +827,12 @@ pub fn spawnChild(
     }
     // En el hart del padre. Si no hay hilo, el espacio ya se destruyó (y
     // sus marcas nuevas murieron sin haberse usado).
-    const id = startIn(thread.homeOf(thread.currentId()), space, argument) orelse {
+    const start = switch (image) {
+        .program => user_base,
+        .elf => elf_image.start,
+        .sealed => |region| images[region].start,
+    };
+    const id = startIn(thread.homeOf(thread.currentId()), space, argument, start) orelse {
         _ = deleteCap(parent, proc_slot);
         return abi.FB_ERR_BUSY;
     };

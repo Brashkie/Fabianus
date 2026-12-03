@@ -912,7 +912,11 @@ const client_pages: u64 = 4;
 const requests_endpoint: u64 = 2;
 
 fn startServer(target: u64, meta: u64, data: u64) u64 {
-    return spawnOrPanic(target, .fs_server, client_pages, &.{
+    return startServerPages(target, meta, data, client_pages);
+}
+
+fn startServerPages(target: u64, meta: u64, data: u64, pages: u64) u64 {
+    return spawnOrPanic(target, .fs_server, pages, &.{
         selftest_ipc.endpoint(0, requests_endpoint, recv),
         selftest_ipc.endpoint(1, 0, send),
         regionCap(2, meta, send | recv),
@@ -1148,6 +1152,73 @@ fn testLaunchedClients(harts: u64) void {
 }
 
 // ---------------------------------------------------------------------------
+// Programas desde archivos (Hito 42).
+
+const exec_pages: u64 = 16;
+const page_size: u64 = abi.FB_PAGE_SIZE;
+const badge_exec: u64 = 0x42_e000;
+
+fn copyInto(number: u64, bytes: []const u8) void {
+    var offset: u64 = 0;
+    while (offset < bytes.len) : (offset += page_size) {
+        const frame: [*]u8 = @ptrFromInt(abi.fb_uspace_region_frame(number, offset / page_size));
+        const length = @min(bytes.len - offset, page_size);
+        @memcpy(frame[0..length], bytes[offset..][0..length]);
+    }
+}
+
+/// El lanzador de tests/exec_check.rs escribe el ELF de tests/elf_hello.rs
+/// en "/bin/hello", lo vuelve a leer del disco a través del servidor y el
+/// driver, y lo lanza: el kernel solo carga lo que acepta SPARK
+/// (Elf_Check), con los permisos de cada segmento.
+fn testExecFromFile(harts: u64) void {
+    const frames_before = selftest_user.poisonFreeFrames();
+    const queue = createOrPanic(1);
+    const meta = createOrPanic(abi.FB_FS_META_PAGES);
+    const data = createOrPanic(exec_pages);
+    // El ELF, al principio de la región: es lo que el lanzador escribe.
+    const elf = @import("selftest_elf.zig").elfHello();
+    copyInto(data, elf);
+    // Y otra copia en una región justa, para lanzar con una longitud que no cabe.
+    const small = createOrPanic((elf.len + page_size - 1) / page_size);
+    copyInto(small, elf);
+    const far = harts - 1;
+    const driver = spawnOrPanic(far, .disk_driver, 0, &.{
+        selftest_ipc.endpoint(0, 0, recv),
+        .{ .slot = 1, .kind = abi.FB_CAP_DEVICE, .object = abi.FB_DEVICE_DISK, .rights = send | recv },
+        selftest_ipc.endpoint(2, 1, recv),
+        regionCap(3, queue, send | recv),
+        regionCap(4, meta, send | recv),
+        regionCap(5, data, send | recv),
+    });
+    const server = startServerPages(far, meta, data, exec_pages);
+
+    const launcher = spawnOrPanic(0, .exec_check, 1 | elf.len << 8, &.{
+        selftest_ipc.badged(0, requests_endpoint, send, badge_exec),
+        regionCap(1, data, send | recv),
+        .{ .slot = 2, .kind = abi.FB_CAP_PROGRAM, .object = abi.FB_PROGRAM_ELF, .rights = send },
+        selftest_ipc.endpoint(3, launcher_home, recv),
+        .{ .slot = 4, .kind = abi.FB_CAP_PROGRAM, .object = 0, .rights = send },
+        regionCap(5, small, recv),
+    });
+    // La región justa vive mientras el lanzador la tenga: al borrarla deja
+    // sitio para la imagen sellada (Hito 43).
+    region.release(small);
+    expectExit(launcher, "lanzador de programas ELF");
+    expectExit(startClientWith(8, data, badge_exec + 0x10), "cliente que para el servidor de los ELF");
+    expectExit(server, "servidor de los ELF");
+    expectExit(driver, "driver de los ELF");
+
+    region.release(queue);
+    region.release(meta);
+    region.release(data);
+    ipc.clearSignal(launcher_home);
+    if (process.recordsInUse() != 0) @panic("quedan registros de hijos ELF");
+    if (selftest_user.poisonFreeFrames() != frames_before) @panic("los programas ELF perdieron marcos");
+    passed("un proceso escribe un programa ELF en un archivo, lo lee del disco y lo lanza: datos globales con su valor, W^X en cada segmento, la region ya no importa tras lanzarlo y 31 lanzamientos sin autoridad o con un ELF mal hecho no dejan nada; desde una imagen sellada, los hijos comparten el codigo, que nadie puede escribir, y 10 intentos sin autoridad o sin sitio no dejan nada; un hijo usa sus 16 paginas de pila, que llegan a cero al tocarlas, y salirse de ella falla");
+}
+
+// ---------------------------------------------------------------------------
 // Cortes de luz (Hito 36).
 
 fn startCrashClient(argument: u64, data: u64) u64 {
@@ -1331,6 +1402,7 @@ pub fn run(harts: u64) void {
     testFileSystemThroughServer(harts);
     testClientsThatLeave(harts);
     testLaunchedClients(harts);
+    testExecFromFile(harts);
     testCrashConsistency(harts);
 }
 

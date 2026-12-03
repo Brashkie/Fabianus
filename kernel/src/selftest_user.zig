@@ -215,6 +215,9 @@ fn testSpacesAreIsolated() void {
     const first = spawnOrPanic(.isolated, 0x1111);
     const second = spawnOrPanic(.isolated, 0x2222222);
     const va = user_stack_top - page_size;
+    // La pila llega al primer acceso (Hito 44): quizá aún no la han tocado.
+    process.touchForTest(process.spaceOf(first), va);
+    process.touchForTest(process.spaceOf(second), va);
     const first_page = abi.fb_uspace_translate(process.spaceOf(first), va, abi.FB_ACCESS_WRITE);
     const second_page = abi.fb_uspace_translate(process.spaceOf(second), va, abi.FB_ACCESS_WRITE);
     if (first_page == 0 or second_page == 0 or first_page == second_page) {
@@ -264,6 +267,42 @@ fn testUserCannotKeepTheCpu() void {
     uart.print("\n");
 }
 
+/// Hito 44: la pila llega página a página, a cero, en el primer acceso.
+fn testDemandPages() void {
+    const limit = abi.FB_TIMEBASE_HZ * 20;
+    // Un proceso que no toca su pila no tiene ninguna página de ella, pero
+    // todas están reservadas; nada fuera de la pila lo está.
+    const id = spawnOrPanic(.spin, 0);
+    const space = process.spaceOf(id);
+    var page: u64 = 1;
+    while (page <= user_stack_pages) : (page += 1) {
+        const va = user_stack_top - page * page_size;
+        if (abi.fb_uspace_translate(space, va, abi.FB_ACCESS_READ) != 0) @panic("una pagina de la pila mapeada sin tocarla");
+        if (!process.reservedForTest(space, va) or !process.reservedForTest(space, va + page_size - 1)) {
+            @panic("una pagina de la pila sin reservar");
+        }
+    }
+    if (process.reservedForTest(space, stack_bottom - 1) or process.reservedForTest(space, user_stack_top) or
+        process.reservedForTest(space, user_base))
+    {
+        @panic("una reserva fuera de la pila");
+    }
+    process.requestKill(id);
+    riscv.enableInterrupts();
+    const start = timer.now();
+    while (thread.isAlive(id)) {
+        if (timer.now() - start > limit) @panic("el proceso no murio");
+    }
+    riscv.disableInterrupts();
+    if (process.reservedForTest(space, user_stack_top - 8)) @panic("las reservas sobreviven al proceso");
+
+    // El kernel lee a cero una página que el programa no ha tocado, y cada
+    // página de la pila conserva lo que se escribe en ella.
+    expectExitWith(.lazy_stack, 0, &process.console_grant);
+    expectLastWrite(&.{ 0, 10 });
+    passed("la pila llega pagina a pagina al tocarla: sin tocarla no hay marcos, el kernel la lee a cero y sus 16 paginas guardan lo suyo");
+}
+
 fn testResourcesAreExhaustedAndReused() void {
     var ids: [max_spaces]u64 = undefined;
     for (&ids) |*id| id.* = spawnOrPanic(.registers, 0);
@@ -289,6 +328,7 @@ pub fn run() void {
     testFaultsKillOnlyTheProcess();
     testKernelIsNotADeputy();
     testSpacesAreIsolated();
+    testDemandPages();
     testUserCannotKeepTheCpu();
     testResourcesAreExhaustedAndReused();
 

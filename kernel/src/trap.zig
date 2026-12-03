@@ -147,6 +147,10 @@ fn handleException(frame: *abi.fb_trap_frame) void {
         if (frame.scause == cause_user_ecall) {
             syscall.handle(frame);
             thread.rescheduleIfOutranked();
+        } else if ((frame.scause == cause_load_page_fault or frame.scause == cause_store_page_fault) and
+            process.demandPage(process.currentSpace(), frame.stval))
+        {
+            // Una página reservada recibe su marco: se repite la instrucción.
         } else {
             process.terminateCurrent(.{
                 .kind = .faulted,

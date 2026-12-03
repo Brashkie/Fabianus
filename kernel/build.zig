@@ -182,6 +182,33 @@ pub fn build(b: *std.Build) void {
     });
     kernel_module.addIncludePath(spawn_check_image.getOutput().dirname());
 
+    // Hito 42: un programa ELF de verdad (con datos modificables), que las
+    // pruebas escriben en un archivo y cargan desde él, y su lanzador.
+    const elf_hello = b.addSystemCommand(&rust_flags);
+    elf_hello.addArgs(&.{ "--crate-type=bin", "--crate-name=elf_hello", "-Clink-arg=--strip-all" });
+    elf_hello.addFileArg(b.path("tests/elf_hello.rs"));
+    elf_hello.addPrefixedFileArg("--extern=fb_abi=", rust_abi_library);
+    elf_hello.addPrefixedFileArg("--extern=fb_user=", rust_user_library);
+    elf_hello.addPrefixedFileArg("-Clink-arg=-T", b.path("tests/program.ld"));
+    elf_hello.addArg("-o");
+    const elf_hello_elf = elf_hello.addOutputFileArg("elf_hello.elf");
+    kernel_module.addIncludePath(elf_hello_elf.dirname());
+    b.getInstallStep().dependOn(&b.addInstallFile(elf_hello_elf, "elf_hello.elf").step);
+
+    const exec_check = b.addSystemCommand(&rust_flags);
+    exec_check.addArgs(&.{ "--crate-type=bin", "--crate-name=exec_check" });
+    exec_check.addFileArg(b.path("tests/exec_check.rs"));
+    exec_check.addPrefixedFileArg("--extern=fb_abi=", rust_abi_library);
+    exec_check.addPrefixedFileArg("--extern=fb_user=", rust_user_library);
+    exec_check.addPrefixedFileArg("-Clink-arg=-T", b.path("drivers/uart/driver.ld"));
+    exec_check.addArg("-o");
+    const exec_check_elf = exec_check.addOutputFileArg("exec_check.elf");
+    const exec_check_image = b.addObjCopy(exec_check_elf, .{
+        .basename = "exec_check.bin",
+        .format = .bin,
+    });
+    kernel_module.addIncludePath(exec_check_image.getOutput().dirname());
+
     // La imagen del disco de pruebas, con un patrón conocido (tools/mkdisk.zig).
     const mkdisk = b.addExecutable(.{ .name = "mkdisk", .root_module = b.createModule(.{
         .root_source_file = b.path("tools/mkdisk.zig"),

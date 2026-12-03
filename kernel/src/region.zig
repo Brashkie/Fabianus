@@ -23,6 +23,10 @@ pub const max_regions: u64 = abi.FB_USPACE_MAX_REGIONS;
 
 /// Regiones que el kernel aún retiene: ninguna capability la nombra todavía.
 var held = [_]bool{false} ** (max_regions + 1);
+/// Regiones selladas (Hito 43): imágenes de programas. SPARK lleva lo mismo
+/// (Is_Sealed); esta copia es para saber, sin preguntarle, qué número es una
+/// imagen.
+var sealed = [_]bool{false} ** (max_regions + 1);
 var freed_count: u64 = 0;
 
 fn enter() u64 {
@@ -41,8 +45,9 @@ fn leave(saved: u64) void {
 pub fn create(pages: u64) ?u64 {
     const saved = enter();
     defer leave(saved);
-    const region = abi.fb_uspace_region_create(pages);
+    const region = abi.fb_uspace_region_create(pages, 0);
     if (region == 0) return null;
+    sealed[region] = false;
     var page: u64 = 0;
     while (page < pages) : (page += 1) {
         const physical = abi.fb_uspace_region_frame(region, page);
@@ -54,6 +59,23 @@ pub fn create(pages: u64) ?u64 {
     return region;
 }
 
+/// Crea una región sellada (Hito 43) y la retiene como `create`. Sus páginas
+/// no se borran: quien la crea debe escribir cada byte de cada página antes
+/// de concederla. Nadie podrá escribirla después (User_Space). Con el
+/// cerrojo global.
+pub fn createSealedLocked(pages: u64) ?u64 {
+    const region = abi.fb_uspace_region_create(pages, 1);
+    if (region == 0) return null;
+    sealed[region] = true;
+    held[region] = true;
+    return region;
+}
+
+/// Si la región existe y está sellada.
+pub fn isSealed(region: u64) bool {
+    return region >= 1 and region <= max_regions and sealed[region] and abi.fb_uspace_region_frame(region, 0) != 0;
+}
+
 /// El objeto de su capability.
 pub fn object(region: u64) u64 {
     return region - 1;
@@ -63,6 +85,10 @@ pub fn object(region: u64) u64 {
 pub fn release(region: u64) void {
     const saved = enter();
     defer leave(saved);
+    releaseLocked(region);
+}
+
+pub fn releaseLocked(region: u64) void {
     held[region] = false;
     reclaimLocked();
 }
@@ -76,6 +102,8 @@ pub fn pagesOf(region: u64) u64 {
 
 /// FB_SYS_REGION_MAP: une el espacio a la región de la capability y mapea
 /// todas sus páginas desde `va`. Con el cerrojo global (llamada al sistema).
+/// Una imagen sellada se da sin Send (FB_SYS_IMAGE_CREATE), y Send no se puede
+/// añadir: solo se mapea para leer.
 /// Fuera de línea: dentro del despacho de llamadas, sus bucles harían que
 /// todas las llamadas guardaran más registros.
 pub noinline fn map(space: u64, cap: u64, va: u64) u64 {
@@ -88,7 +116,8 @@ pub noinline fn map(space: u64, cap: u64, va: u64) u64 {
     const pages = pagesOf(region);
     var page: u64 = 0;
     while (page < pages) : (page += 1) {
-        const status = abi.fb_uspace_region_map(space, region, page, va + page * page_size, @intFromBool(writable));
+        const perm: u64 = if (writable) abi.FB_PERM_READ_WRITE else abi.FB_PERM_READ;
+        const status = abi.fb_uspace_region_map(space, region, page, va + page * page_size, perm);
         switch (status) {
             abi.FB_USPACE_OK => {},
             abi.FB_USPACE_CONFLICT => return abi.FB_ERR_BUSY,
@@ -120,7 +149,7 @@ pub fn reclaim() void {
     reclaimLocked();
 }
 
-fn reclaimLocked() void {
+pub fn reclaimLocked() void {
     var region: u64 = 1;
     while (region <= max_regions) : (region += 1) {
         if (held[region]) continue;

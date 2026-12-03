@@ -17,6 +17,380 @@ experimental evidence.
 
 ---
 
+## Milestone 44 — Demand paging: a process pays only for the pages it touches
+
+- **Goal:** until now a new process received its whole stack (four pages)
+  and every page of `.bss`, cleared to zero, before running its first
+  instruction, and gave them all back when it ended, whether it used them
+  or not. Clearing memory was most of what a launch cost. Linux maps the
+  stack and `.bss` on demand: a page exists from the first access. Now
+  Fabianus does the same, and the stack grows to 16 pages (64 KiB) without
+  costing anything until it is used.
+- **Reserves:** when a process is created, its stack and the data pages
+  that hold no byte of the file (the pages that are all `.bss`) are not
+  mapped but reserved. The pages with code, constants or bytes of `.data`
+  are loaded as before. A read or a write in a reserved page that is not
+  mapped yet faults; the kernel maps a fresh frame cleared to zero, readable
+  and writable but never executable, and the instruction runs again. A
+  fault anywhere else, an instruction fault, or a reserved page when no
+  frame is left still ends the process, with the same cause and address.
+- **The kernel reads reserved pages too:** a system call that reads user
+  memory (`FB_SYS_WRITE`, the request of `FB_SYS_SPAWN`) maps a reserved page the
+  program has not touched yet, so it reads zeros, as the program would.
+- **Proved in SPARK** (`Demand_Map`, new): the faulting address comes from
+  the program, and `Demand_Map` is the only thing that looks at it.
+  - `Find` answers yes exactly when the address lies in a reserve of that
+    space: nothing outside a reserve ever gets a page.
+  - Every reserve is page aligned, not empty, inside the user window, and
+    does not overlap another reserve of the same space (`Well_Formed`, kept
+    by every operation): each page belongs to at most one reserve.
+  - The reserves of a space change only through `Clear` and `Add` for that
+    space: creating or ending another process never touches them.
+  That the frame belongs to the space and never replaces a mapped page is
+  already proved by `User_Space`.
+- **Tests:**
+  - kernel: 20,000 random operations on the reserves (adds with bad spaces,
+    empty, unaligned, outside the window, overlapping or past the limit,
+    clears, and lookups at the edges of every reserve), compared with a
+    separate model: SPARK and the model accept, reject and find the same,
+    and every reason appears; a process that never touches its stack has
+    no page of it, all 16 reserved and nothing around them; its reserves
+    are gone when it dies; the kernel reads an untouched page as zeros; the
+    16 stack pages each keep their own value; the loader test of milestone
+    42, for its 100 random segments, both from a file and from a sealed
+    image: data pages without file bytes are reserved, unmapped until
+    touched and then zero, every other page is mapped at once;
+  - from user space (`tests/exec_check.rs`): a child ELF touches every page
+    of its stack below the current one, each starts at zero and keeps what
+    it gets; a child that writes just below its stack faults.
+- **Measurements** (`-icount`, 4 harts, median of 5 runs of 64; Linux 6.12
+  in the same QEMU, on the same CPU):
+
+  | Operation | Fabianus | Linux |
+  |---|---|---|
+  | Create a child from a built-in image that exits at once, and wait for it | 10943 ns (15193 in milestone 43) | 238798 ns (`posix_spawn`) |
+  | Launch the 12720-byte static ELF from a sealed image, and wait for it | 14056 ns (18226) | 238798 ns (`posix_spawn`) |
+  | Launch the same ELF from the region holding its file, and wait for it | 18239 ns (22328) | 238798 ns (`posix_spawn`), 884435 ns (`fork` + `execve`) |
+  | A process exits with no handle / with 16 handles | 9100 / 9970 ns (9239 / 10103) | 89789 / 79409 ns |
+
+  - Launching got 23 to 28 % cheaper: a child that exits at once no longer
+    clears four stack pages and its `.bss` pages, and gives fewer frames
+    back when it ends.
+  - Per launch from an image, `memset` went from 6,376 to 3,236
+    instructions, and the launch from 18,304 to 14,113 instructions on its
+    hart. `Demand_Map` costs 153 instructions for the two reserves and 34
+    for the fault of the one stack page the child touches.
+  - A first version written in Zig alone was 70 to 180 ns faster; the
+    proved unit was kept.
+  - Other operations did not move: round trip on one hart / across harts
+    1982 / 4835 ns, shared 4 KiB 10988 ns, open and close 6672 ns, `STAT`
+    2787 ns, reading 4 KiB 8293 instructions, rewriting 4 KiB 13937,
+    creating and deleting a file 21212, renaming 13147.
+- **Verification:**
+  - full proof from scratch with nothing pending: 3286 checks
+    (3230 in milestone 43; 56 in `Demand_Map`);
+  - 161 self-tests (two new: the reserves against a model, and the stack
+    on demand) with 1 and 4 harts, in Debug and optimized builds, and with
+    `-icount`: 8 of 8 serial boots with each;
+  - real kills: 400 QEMU kills at random moments (24,153 complete rounds
+    of the workload before them): all 400 disks were in a state of the
+    workload, and all 22 states appeared;
+  - stress: 4 QEMU at once, 12 rounds with 1 hart and 12 with 4 harts:
+    48 of 48 with each. A first run with 4 harts failed 1 of 48 in the
+    CPU-share test, which measures real time; run again on its own, 48
+    of 48.
+- **Mutations:**
+  - runtime: 146 of 146 caught. New (15): the stack not reserved; the
+    stack one page short; the `.bss` of an ELF not reserved; the `.bss` of
+    an image not reserved; the last page with file bytes reserved; an
+    empty reserve breaking the load; a demand page not cleared; a demand
+    page not writable; a fault not checked against the reserves; reserves
+    outliving their process; read faults not served; write faults not
+    served; the kernel not filling a page it reads; reserves allowed
+    outside the user window; `Find` including the end of a reserve. The
+    131 of milestones 35-43 again (one of milestone 43, a cleared data
+    page, no longer exists: the page is now reserved, and the new "demand
+    page not cleared" takes its place). "The stack not reserved" did not
+    compile at first (an unused parameter) and was run again.
+  - SPARK: 7 of 7 new ones rejected by the proof: `Add` not checking
+    overlaps, not checking the range, accepting a full list, or not
+    counting the new reserve; `Clear` not emptying; `Find` looking at one
+    reserve too many, or including the end of a reserve.
+  - regression: the 9 of milestone 34 (disk driver, DMA, PMP) caught again.
+- **Limits:**
+  - Pages are only added, never taken back while the process runs: a
+    stack that grew once keeps its pages until the process ends.
+  - The data pages of a sealed image are still copied at launch, not on
+    first access.
+  - Page tables are still cleared when the process ends.
+
+## Milestone 43 — Sealed images: processes share their code
+
+- **Goal:** until now every launch of an ELF checked its headers again and
+  copied all its pages, code included, into fresh frames: ten processes
+  running the same program held ten copies of its code. Linux shares the
+  code of a program through the page cache, and relies on page permissions
+  to keep it read-only. Now a checked program can be kept in a sealed
+  image: its code and constants are loaded once, and every process launched
+  from it maps those same pages. Only its data is copied.
+- **Sealed images (`FB_SYS_IMAGE_CREATE`, 27):**
+  - The parent passes the loader capability, the region holding the file
+    and its length, as for `FB_SYS_SPAWN_ELF`, and a free slot. The kernel
+    copies the header page, checks it with `Elf_Check`, and writes the
+    program into a new sealed region: every page of the code and constant
+    segments, and the data pages that hold bytes of the file (up to
+    `FB_IMAGE_MAX_PAGES`, 16). The pages of `.bss` are not stored.
+  - The parent receives a region capability for the image, with `Recv` and
+    `Grant`, never `Send`, and rights can only shrink. It can map the image
+    to read it, and give it to other processes.
+  - The image does not depend on the file: the region with the file can
+    change or go away at once. The image lives while a capability names it
+    or a process uses its pages.
+- **Launching from an image (`FB_SYS_SPAWN_IMAGE`, 28):** takes the image
+  capability (with `Recv`), the request and the argument of
+  `FB_SYS_SPAWN`. No header check, no loader capability: holding the image
+  is the authority to launch that program, and nothing else. The code and
+  constant pages of the child are the pages of the image; each data page is
+  a fresh frame copied from the image, and each `.bss` page a fresh frame
+  cleared to zero.
+- **Proved in SPARK** (`User_Space`): a region can be sealed when it is
+  created, before any space can join it, and then
+  - no address space ever has a writable mapping of a page of a sealed
+    region (`Lemma_Sealed`);
+  - only pages of a sealed region can be mapped executable from a region;
+    a page of an ordinary region is never executable;
+  - `Region_Frame_For` never gives the physical address of a sealed page, so
+    no driver can point a DMA transfer at shared code;
+  - the isolation theorem still holds: two spaces reach the
+    same frame only through a region both have joined.
+  These facts are part of the invariant that every operation keeps:
+  `Frames_Owned` now checks, for each leaf, both who owns its frame and
+  which permissions its region allows.
+- **Tests:**
+  - kernel: the loader test of milestone 42 again, now also through a
+    sealed image in two spaces at once for each of its 100 random segments:
+    every byte is the file's or zero, with the segment's permissions; code
+    and constant pages are the image's own frames, shared; data pages are
+    private to each space. A sealed image cannot be mapped writable nor
+    give its address for DMA, even to a space that joined it; an ordinary
+    region cannot be mapped executable; the real ELF's image does not
+    depend on its file; writing one process's data does not change
+    another's; images are freed when nobody reaches them, and a new region
+    with an image's number is not sealed;
+  - from user space (`tests/exec_check.rs`): with all four regions in use,
+    no image can be created and the slot stays empty; after freeing one,
+    the image is created and the file erased; children launched from it
+    see their globals with their initial values every time; a child that
+    writes the shared code, writes the constants or jumps into its data
+    faults, and the next child finds the code unchanged; launching from an
+    ordinary region, an endpoint, an empty slot or an image without `Recv`
+    is refused, as is creating an image without the loader, from a region
+    without `Recv`, into an occupied slot or from a broken ELF; a child
+    keeps running after its image capability is deleted.
+- **Measurements** (`-icount`, 4 harts, median of 5 runs of 64; Linux 6.12
+  in the same QEMU, on the same CPU):
+
+  | Operation | Fabianus | Linux |
+  |---|---|---|
+  | Launch the 12720-byte static ELF from a sealed image, and wait for it | 18226 ns | 238798 ns (`posix_spawn`) |
+  | Launch the same ELF from the region holding its file, and wait for it | 22328 ns (22271 in milestone 42) | 238798 ns (`posix_spawn`), 884435 ns (`fork` + `execve`) |
+  | Create a child from a built-in image that exits at once, and wait for it | 15193 ns (15156) | 238798 ns (`posix_spawn`) |
+  | A process exits with no handle / with 16 handles | 9239 / 10103 ns (9239 / 10100) | 89789 / 79409 ns |
+
+  - An image saves about 4,100 ns per launch: no header check, and the
+    code and constant pages are mapped, not filled.
+  - What is left is mostly clearing memory: `memset` takes 6,376
+    instructions per launch (four stack pages, two `.bss` pages and the
+    page tables when the process ends) and `memcpy` 1,363 (the data page).
+  - Splitting the page filling into a helper first made launching from a
+    file about 200 ns slower; with the helper inlined it is within 60 ns
+    of milestone 42.
+  - Other operations: round trip on one hart / across harts 1982 /
+    4836 ns, shared 4 KiB 10988 ns, open and close 6672 ns, `STAT`
+    2787 ns, reading 4 KiB 8304 instructions, rewriting 4 KiB 13985,
+    creating and deleting a file 21286, renaming 13157.
+- **Verification:**
+  - full proof from scratch with nothing pending: 3230 checks
+    (3159 in milestone 42);
+  - 159 self-tests (one new: the rules of sealed images; the loader test
+    now also builds two spaces from an image) with 1 and 4 harts, in Debug
+    and optimized builds, and with `-icount`: 8 of 8 serial boots with
+    each;
+  - real kills: 400 QEMU kills at random moments (23,530 complete rounds
+    of the workload before them): all 400 disks were in a state of the
+    workload, and all 22 states appeared;
+  - stress: 4 QEMU at once, 12 rounds with 1 hart and 12 with 4 harts:
+    48 of 48 with each. A first run with 4 harts, with the computer
+    busy, failed 3 of 48 in the CPU-share test, which measures real time;
+    run again on its own, 48 of 48.
+- **Mutations:**
+  - runtime: 132 of 132 caught. New (13): launching from an ordinary
+    region; launching from an image without `Recv`; the image into an
+    occupied slot; the image not storing the data pages; half a data page
+    copied; data pages not cleared; the image starting at `user_base`; the
+    image region not sealed; a new region inheriting the seal; not
+    collecting free regions before sealing; the image filled from itself;
+    the image's code copied to another page; DMA on an image. The 119 of
+    milestones 35-42 again.
+  - SPARK: 9 of 9 new ones rejected by the proof: writing a sealed region,
+    executing an ordinary region, creating without setting the seal,
+    sealing a region in use, `Seal_Ok` not looking at writing, `Seal_Ok`
+    not looking at execution, `Frames_Owned` without `Seal_Ok`, the seal
+    lemma with a joined region, DMA on an image.
+  - regression: the 9 of milestone 34 (disk driver, DMA, PMP)
+    caught again.
+- **Limits:**
+  - An image takes one of the four regions of the system, and at most 16
+    pages.
+  - The kernel does not find images by itself: a process that wants
+    sharing must create the image and hand out its capability. Launching
+    from a file (`FB_SYS_SPAWN_ELF`) still copies everything.
+  - Each process still clears its own stack and `.bss` pages when it
+    starts, and its page tables when it ends: most of what a launch from an
+    image costs.
+
+## Milestone 42 — Programs loaded from files
+
+- **Goal:** until now a process could only launch the few images built into
+  the kernel, flat and read-only: no program could have a writable global
+  variable. Linux runs any ELF file with `execve`. Now a process can read an
+  ELF executable from the file system and launch it, and the kernel loads
+  only what a proved checker accepts.
+- **Launching an ELF (`FB_SYS_SPAWN_ELF`, 26):**
+  - The parent reads the file through the file system server into a shared
+    region, as any client reads a file (the data goes by DMA from the disk
+    to the region). It then calls `FB_SYS_SPAWN_ELF` with the region, the
+    file length and the same request as `FB_SYS_SPAWN` (capabilities for
+    the child, a `Process` capability for the parent, an optional notice).
+  - Authority: a `Program` capability for the loader (object
+    `FB_PROGRAM_ELF`, which the kernel grants) and the region with `Recv`.
+    A process without the loader capability can still launch the images
+    it was given, but cannot run arbitrary code.
+  - The kernel copies the first page of the file (the ELF header and the
+    program header table) into its own memory before looking at it, so the
+    parent, another hart or a DMA transfer cannot change it between the
+    check and the load.
+  - Each loadable segment is copied from the region into fresh pages of the
+    child, with its own permissions: read, read-write or read-execute. The
+    rest of each page (the end of `.bss`, the padding around each segment)
+    is zero. Every byte is written once: file bytes are copied and only the
+    rest is cleared. The child owns its copy: the region can change or go
+    away as soon as `FB_SYS_SPAWN_ELF` returns.
+  - Programs can now have `.data` and `.bss`: the test program in Rust
+    (`tests/elf_hello.rs`, 12720 bytes) is linked with three segments by
+    `tests/program.ld`.
+  - The kernel now runs `fence.i` before a process first enters user mode,
+    on the hart that runs it, so that hart never executes stale
+    instructions from its cache. QEMU does not need it; real hardware does.
+    It costs nothing measurable.
+- **Proved in SPARK** (`Elf_Check`, new): if the checker accepts a file,
+  - there are 1 to 4 loadable segments, and each one lies entirely inside
+    the image window (64 pages from `FB_ELF_IMAGE_BASE`), with no sum
+    overflowing;
+  - each segment's file bytes lie inside the file and are no more than its
+    size in memory;
+  - each segment starts at the same offset within its page in the file and
+    in memory, so every page of memory takes its bytes from a single page
+    of the file;
+  - no segment is both writable and executable (W^X);
+  - no two segments share a page, so loading one never collides with
+    another; with a 64-page window, an accepted program never takes more
+    than 64 frames (plus its stack);
+  - the entry point is aligned and inside an executable segment.
+  Only static RISC-V 64-bit little-endian executables are accepted: no
+  interpreter, no dynamic linking, no TLS. Other program header types
+  (notes, attributes, the GNU stack marker) are ignored.
+- **Tests:**
+  - kernel: the real ELF is accepted with its three segments; 20,000 ELF
+    headers corrupted at random (fields set to random, nearby or boundary
+    values, extra program headers, all segments hidden, short files) must
+    get the same answer, and the same segments, from SPARK and from a
+    separate model written with 128-bit arithmetic. 4,901 of them were
+    accepted, and each of the 14 reasons to refuse appeared at least
+    156 times. A fixed case covers what random headers almost never reach:
+    a table cut by the end of the file, with everything else valid;
+  - the loader: 100 segments that start and end anywhere in their pages,
+    loaded over frames full of garbage: every byte of every page is the
+    file's byte or zero, with the segment's permissions, and no page more;
+  - from user space (`tests/exec_check.rs`, in Rust): a process writes the
+    ELF into `/bin/hello`, erases the region, reads the file back from the
+    disk and launches it: the child sees its globals with their initial
+    values (every time, although the previous child changed them); writing
+    its code or its read-only data, or jumping into its data, faults; the
+    child does not depend on the region after the launch; and 31 launches
+    without authority (another `Program`, an endpoint, a region without
+    `Recv`) or with a broken ELF (bad magic, machine, table, entry, flags,
+    window, overlapping segments, sizes, offsets, interpreter, TLS, a
+    length larger than the region) are refused and leave nothing behind.
+
+- **Faster memory copies:** the kernel's `memcpy` now moves 64 bytes per
+  loop (20 instructions instead of 40) and `memset` clears 128 bytes per
+  loop (19 instructions instead of 22 for the same bytes). Clearing and
+  copying pages is most of the cost of creating a process, so every
+  operation that creates, maps or copies got faster, not only the loader.
+  The buffer the ELF header is copied into is aligned to 8, so that copy
+  goes by words.
+- **Measurements** (`-icount`, 4 harts, median of 5 runs of 64; Linux 6.12
+  in the same QEMU, on the same CPU):
+
+  | Operation | Fabianus | Linux |
+  |---|---|---|
+  | Launch a 12720-byte static ELF already read from a file, and wait for it | 22271 ns | 238798 ns (`posix_spawn`), 884435 ns (`fork` + `execve`) |
+  | Create a child from a built-in image that exits at once, and wait for it | 15156 ns (15935 in milestone 41) | 238798 ns (`posix_spawn`) |
+  | A process exits with no handle / with 16 handles | 9239 / 10100 ns (9709 / 10570) | 89789 / 79409 ns |
+
+  - Launching an ELF costs about 7,100 ns more than a built-in image:
+    checking the headers (1,256 instructions) and four more pages to map
+    and fill (code, constants and three pages of data, against one page).
+  - Through the loader's history: 26423 ns at first, 25837 ns writing each
+    byte once, 25535 ns with the aligned header and no extra copies, and
+    22271 ns with the unrolled `memcpy` and `memset`.
+  - Linux's `posix_spawn` reads a static ELF from the page cache; Fabianus's
+    parent has already read the file into a region, so the comparison does
+    not include reading the file.
+  - Other operations after the unrolling: shared 4 KiB 10989 ns,
+    open and close 6670 ns, `STAT` 2787 ns, reading 4 KiB 8290
+    instructions (8320), rewriting 4 KiB 13935 (13955), creating and
+    deleting a file 21204 (21234), renaming 13182.
+- **Verification:**
+  - full proof from scratch with nothing pending: 3159 checks
+    (3088 in milestone 41);
+  - 158 self-tests (four new: the real ELF, random headers, the loader's
+    bytes, launching from a file) with 1 and 4 harts, in Debug and
+    optimized builds, and with `-icount`: 8 of 8 serial boots with each;
+  - real kills: 400 QEMU kills at random moments (20,105 complete rounds
+    of the workload before them): all 400 disks were in a state of the
+    workload, and all 22 states appeared;
+  - stress: 4 QEMU at once, 12 rounds with 1 hart and 12 with 4 harts:
+    48 of 48 with each.
+- **Mutations:**
+  - runtime: 119 of 119 caught. New (20): the loader not checking its
+    object; the ELF region with only `Send`; a length not checked against
+    the region; `SPAWN` accepting the loader; reading the header from the
+    second page; not clearing the start or the end of a page; copying from
+    another point of the page; an ELF starting at `user_base`; RWX accepted
+    as RX; RW loaded as RX; an interpreter accepted; a table past the end
+    of the file (it survived at first: the fixed case above was added for
+    it); another machine; the specification not asking for the same offset
+    within the page; segments not checked; overlapping segments; the entry
+    point in any segment, or odd; more segments than room. The 99 of
+    milestones 35-41 again.
+  - SPARK: 8 of 9 new ones rejected by the proof: the table leaving the
+    first page, the last page without subtracting one, a zero size in
+    memory, unchecked or overlapping segments, the entry point in any
+    segment or odd, more segments than room. The ninth removed a helper
+    lemma, and the proof still passed: the lemma was not needed, so it was
+    deleted.
+  - regression: the 9 of milestone 34 (disk driver, DMA, PMP) caught again.
+- **Limits:**
+  - The whole file must fit in a region (16 pages, 64 KiB, the largest
+    file); the parent reads it before launching, so a program is read
+    once per launch. The kernel does not read files itself, and does not
+    share the code pages of two processes running the same program.
+  - Only static executables; no position-independent executables, shared
+    libraries or relocations.
+  - `FB_PROGRAMS` is now 3: the last capability object is the loader.
+
 ## Milestone 41 — Processes that create processes
 
 - **Goal:** until now only the kernel created processes, and it chose every

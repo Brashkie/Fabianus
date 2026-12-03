@@ -19,6 +19,8 @@ const uart = @import("uart.zig");
 const reg_a0: usize = 10;
 const reg_a1: usize = 11;
 const reg_a2: usize = 12;
+const reg_a3: usize = 13;
+const reg_a4: usize = 14;
 const reg_a7: usize = 17;
 
 const ecall_length: u64 = 4;
@@ -38,7 +40,11 @@ fn copyFromUser(space: u64, source: u64, destination: []u8) bool {
     while (copied < destination.len) {
         // Si la suma da la vuelta, cae por debajo de la ventana de usuario y se rechaza.
         const va = source +% copied;
-        const physical = abi.fb_uspace_translate(space, va, abi.FB_ACCESS_READ);
+        var physical = abi.fb_uspace_translate(space, va, abi.FB_ACCESS_READ);
+        // Una página reservada aún sin tocar se lee como si ya estuviera.
+        if (physical == 0 and process.demandPage(space, va)) {
+            physical = abi.fb_uspace_translate(space, va, abi.FB_ACCESS_READ);
+        }
         if (physical == 0) return false;
 
         const offset = va & (page_size - 1);
@@ -93,7 +99,7 @@ fn badgeLive(cap: u64, badge: u64) u64 {
 }
 
 /// FB_SYS_SPAWN (Hito 41): copia la petición y crea el hijo.
-fn spawn(cap: u64, address: u64, argument: u64) u64 {
+fn spawn(source: process.Source, address: u64, argument: u64) u64 {
     const space = process.currentSpace();
     var header: [abi.FB_SPAWN_HEADER_WORDS]u64 = undefined;
     if (!copyFromUser(space, address, std.mem.asBytes(&header))) return abi.FB_ERR_FAULT;
@@ -102,7 +108,7 @@ fn spawn(cap: u64, address: u64, argument: u64) u64 {
     var entries: [abi.FB_CAP_SLOTS]process.SpawnEntry = undefined;
     const bytes = std.mem.sliceAsBytes(entries[0..count]);
     if (!copyFromUser(space, address +% @sizeOf(@TypeOf(header)), bytes)) return abi.FB_ERR_FAULT;
-    return process.spawnChild(space, cap, header[0], header[1], entries[0..count], argument);
+    return process.spawnChild(space, source, header[0], header[1], entries[0..count], argument);
 }
 
 pub fn handle(frame: *abi.fb_trap_frame) void {
@@ -137,7 +143,10 @@ pub fn handle(frame: *abi.fb_trap_frame) void {
         abi.FB_SYS_CAP_DERIVE => capStatus(abi.fb_cap_derive(process.currentSpace(), a0, frame.regs[reg_a1], frame.regs[reg_a2])),
         abi.FB_SYS_CAP_DELETE => capStatus(process.deleteCap(process.currentSpace(), a0)),
         abi.FB_SYS_BADGE_LIVE => badgeLive(a0, frame.regs[reg_a1]),
-        abi.FB_SYS_SPAWN => spawn(a0, frame.regs[reg_a1], frame.regs[reg_a2]),
+        abi.FB_SYS_SPAWN => spawn(.{ .program = a0 }, frame.regs[reg_a1], frame.regs[reg_a2]),
+        abi.FB_SYS_SPAWN_ELF => spawn(.{ .elf = .{ .loader = a0, .region = frame.regs[reg_a3], .length = frame.regs[reg_a4] } }, frame.regs[reg_a1], frame.regs[reg_a2]),
+        abi.FB_SYS_SPAWN_IMAGE => spawn(.{ .image = a0 }, frame.regs[reg_a1], frame.regs[reg_a2]),
+        abi.FB_SYS_IMAGE_CREATE => process.createImage(process.currentSpace(), a0, frame.regs[reg_a1], frame.regs[reg_a2], frame.regs[reg_a3]),
         abi.FB_SYS_PROC_STATUS => process.childStatus(frame),
         abi.FB_SYS_PROC_KILL => process.killChild(a0),
         abi.FB_SYS_YIELD => blk: {
